@@ -331,6 +331,191 @@ def workspace_exec(
     }
 
 
+def _run_workspace_git_op(
+    root: str | Path,
+    cmd: list[str],
+    *,
+    success_status: str,
+    guard_fn: Callable[[dict[str, Any]], str | None],
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+    dry_run: bool = False,
+    fail_fast: bool = False,
+    runner: Callable[..., Any] = subprocess.run,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    status = workspace_status(root, domain=domain, org=org, only=only)
+    results: list[dict[str, Any]] = []
+    for repo in status["repositories"]:
+        base_item: dict[str, Any] = {
+            "path": repo["path"],
+            "relative_path": repo["relative_path"],
+            "branch": repo["branch"],
+            "origin": repo["origin"],
+            "dry_run": dry_run,
+        }
+        guard_status = guard_fn(repo)
+        if guard_status is not None:
+            results.append({**base_item, "status": guard_status, "executed": False, "returncode": None, "stdout": "", "stderr": ""})
+            continue
+        if dry_run:
+            results.append({**base_item, "status": "planned", "executed": False, "returncode": None, "stdout": "", "stderr": ""})
+            continue
+        proc = runner(cmd, cwd=repo["path"], capture_output=True, text=True, check=False)
+        rc = int(proc.returncode)
+        results.append(
+            {
+                **base_item,
+                "status": success_status if rc == 0 else "error",
+                "executed": True,
+                "returncode": rc,
+                "stdout": str(proc.stdout or ""),
+                "stderr": str(proc.stderr or ""),
+            }
+        )
+        if fail_fast and rc != 0:
+            break
+    return status, results
+
+
+def workspace_fetch(
+    root: str | Path,
+    *,
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+    prune: bool = True,
+    dry_run: bool = False,
+    fail_fast: bool = False,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Fetch origin remotes across matching workspace repositories."""
+    cmd = ["git", "fetch", "--prune"] if prune else ["git", "fetch"]
+    status, results = _run_workspace_git_op(
+        root,
+        cmd,
+        success_status="fetched",
+        guard_fn=lambda repo: "skipped_no_origin" if not repo.get("origin") else None,
+        domain=domain,
+        org=org,
+        only=only,
+        dry_run=dry_run,
+        fail_fast=fail_fast,
+        runner=runner,
+    )
+    return {
+        "root": status["root"],
+        "dry_run": dry_run,
+        "command": cmd,
+        "count": len(results),
+        "fetched": sum(1 for r in results if r["status"] == "fetched"),
+        "planned": sum(1 for r in results if r["status"] == "planned"),
+        "skipped": sum(1 for r in results if str(r["status"]).startswith("skipped")),
+        "failed": sum(1 for r in results if r["status"] == "error"),
+        "results": results,
+    }
+
+
+def _pull_guard(repo: dict[str, Any]) -> str | None:
+    if not repo.get("origin"):
+        return "skipped_no_origin"
+    if repo.get("branch") in ("", "HEAD"):
+        return "skipped_detached"
+    if repo.get("dirty"):
+        return "skipped_dirty"
+    if repo.get("active_leases"):
+        return "blocked_active_lease"
+    return None
+
+
+def workspace_pull(
+    root: str | Path,
+    *,
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+    dry_run: bool = False,
+    fail_fast: bool = False,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Fail-closed `git pull --ff-only` across clean, unleased workspace repositories."""
+    cmd = ["git", "pull", "--ff-only"]
+    status, results = _run_workspace_git_op(
+        root,
+        cmd,
+        success_status="pulled",
+        guard_fn=_pull_guard,
+        domain=domain,
+        org=org,
+        only=only,
+        dry_run=dry_run,
+        fail_fast=fail_fast,
+        runner=runner,
+    )
+    return {
+        "root": status["root"],
+        "dry_run": dry_run,
+        "command": cmd,
+        "count": len(results),
+        "pulled": sum(1 for r in results if r["status"] == "pulled"),
+        "planned": sum(1 for r in results if r["status"] == "planned"),
+        "skipped": sum(1 for r in results if str(r["status"]).startswith("skipped")),
+        "blocked": sum(1 for r in results if str(r["status"]).startswith("blocked")),
+        "failed": sum(1 for r in results if r["status"] == "error"),
+        "results": results,
+    }
+
+
+def inspect_planfile_repos(
+    root: str | Path,
+    *,
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Read-only discovery of Planfile configs, ticket indexes, and ticket directories across repos."""
+    status = workspace_status(root, domain=domain, org=org, only=only)
+    items: list[dict[str, Any]] = []
+    for repo in status["repositories"]:
+        rp = Path(repo["path"])
+        configs: set[str] = set()
+        for pat in ("planfile.yaml", "planfile.yml", "*.planfile.yaml", "*.planfile.yml"):
+            for match in rp.glob(pat):
+                if match.is_file():
+                    configs.add(match.name)
+        for cfg_rel in (".planfile/config.yaml", ".planfile/config.yml"):
+            if (rp / cfg_rel).is_file():
+                configs.add(cfg_rel)
+
+        has_planfile_dir = (rp / ".planfile").is_dir()
+        tickets_index = "project/TICKETS.md" if (rp / "project" / "TICKETS.md").is_file() else ""
+        project_dir = rp / "project"
+        ticket_dirs_count = sum(1 for p in project_dir.glob("ticket-*") if p.is_dir()) if project_dir.is_dir() else 0
+        sorted_configs = sorted(configs)
+        enabled = bool(sorted_configs or has_planfile_dir or tickets_index or ticket_dirs_count > 0)
+        items.append(
+            {
+                "path": repo["path"],
+                "relative_path": repo["relative_path"],
+                "layout": repo["layout"],
+                "branch": repo["branch"],
+                "dirty": repo["dirty"],
+                "planfile_enabled": enabled,
+                "planfile_configs": sorted_configs,
+                "has_planfile_dir": has_planfile_dir,
+                "tickets_index": tickets_index,
+                "ticket_dirs_count": ticket_dirs_count,
+                "active_leases": repo["active_leases"],
+            }
+        )
+    return {
+        "root": status["root"],
+        "count": len(items),
+        "planfile_enabled": sum(1 for r in items if r["planfile_enabled"]),
+        "repositories": items,
+    }
+
+
 def plan_migrate_legacy(
     source_root: str | Path,
     target_root: str | Path,

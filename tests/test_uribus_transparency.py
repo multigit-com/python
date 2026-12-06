@@ -112,6 +112,13 @@ class MultiGitUriBusTests(unittest.TestCase):
             self.assertTrue(repos_status["plan_to_log_paired"])
             self.assertEqual(repos_status["result"]["count"], 1)
 
+            (repo_dir / "onedev.planfile.yaml").write_text("integrations: {}\n", encoding="utf-8")
+            pf_uri = invoke_uri("proc://multigit/repos/planfile", {"org": "multigit-com"}, workspace_root=ws, ledger_path=ledger)
+            self.assertTrue(pf_uri["plan_to_log_paired"])
+            self.assertEqual(pf_uri["result"]["count"], 1)
+            self.assertEqual(pf_uri["result"]["planfile_enabled"], 1)
+            self.assertEqual(pf_uri["result"]["repositories"][0]["planfile_configs"], ["onedev.planfile.yaml"])
+
             # Include one failing invocation to confirm error logs still pair plan->log 1:1
             with self.assertRaises(ValueError):
                 invoke_uri("proc://multigit/workspace/resolve", {"target": "../bad"}, workspace_root=ws, ledger_path=ledger)
@@ -140,7 +147,9 @@ class MultiGitUriBusTests(unittest.TestCase):
             cat = json.loads(buf_cat.getvalue())
             self.assertTrue(cat["ok"])
             self.assertFalse(cat["bus_grants_authority"])
+            self.assertEqual(len(cat["supported_uris"]), 9)
             self.assertIn("proc://multigit/forges/list", cat["supported_uris"])
+            self.assertIn("proc://multigit/repos/planfile", cat["supported_uris"])
 
             buf_inv = io.StringIO()
             with redirect_stdout(buf_inv):
