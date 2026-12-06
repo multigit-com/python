@@ -39,6 +39,7 @@ from .personauth import (
     save_token,
 )
 from .providers import PROVIDERS, load_provider_overrides, resolve_provider_specs
+from .wellman_uri import FORBIDDEN_URIS, SUPPORTED_URIS, URIBUS_PROFILE_SCHEMA, invoke_uri
 
 
 def _parse_providers(raw: str) -> list[str]:
@@ -151,6 +152,17 @@ def main(argv: list[str] | None = None) -> int:
     apply_mig_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
     apply_mig_p.add_argument("--apply", action="store_true", help="Execute moves (default is dry-run plan).")
     apply_mig_p.add_argument("--no-symlink-legacy", action="store_true", help="Do not create compatibility symlink at legacy path.")
+
+    # uri (Wellman URI / URI Bus)
+    uri_p = sub.add_parser("uri", help="Inspect or invoke URI Bus (proc://uribus/... and proc://multigit/...) handlers.")
+    uri_sub = uri_p.add_subparsers(dest="uri_cmd", required=True)
+    uri_sub.add_parser("catalog", help="Print URI Bus autonomy profile catalog and supported URIs.")
+    inv_p = uri_sub.add_parser("invoke", help="Invoke a proc://uribus/... or proc://multigit/... URI.")
+    inv_p.add_argument("uri", help="Target proc:// URI.")
+    inv_p.add_argument("--payload", default="{}", help="Optional JSON object payload.")
+    inv_p.add_argument("--root", default=".", help="Workspace root directory.")
+    inv_p.add_argument("--trace-id", default=None, help="Optional X-UriBus-Trace-Id override.")
+    inv_p.add_argument("--ledger", default=None, help="Optional NDJSON plan->log ledger path.")
 
     args = parser.parse_args(argv)
     overrides = load_provider_overrides(args.config)
@@ -376,5 +388,50 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+
+    if args.group == "uri":
+        if args.uri_cmd == "catalog":
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "schema": URIBUS_PROFILE_SCHEMA,
+                        "supported_uris": list(SUPPORTED_URIS),
+                        "forbidden_uris": sorted(FORBIDDEN_URIS),
+                        "bus_grants_authority": False,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        if args.uri_cmd == "invoke":
+            try:
+                payload_obj = json.loads(args.payload) if args.payload else {}
+                if not isinstance(payload_obj, dict):
+                    raise ValueError("--payload must decode to a JSON object")
+                out = invoke_uri(
+                    args.uri,
+                    payload_obj,
+                    workspace_root=args.root,
+                    trace_id=args.trace_id,
+                    ledger_path=args.ledger,
+                )
+                print(json.dumps(out, indent=2, ensure_ascii=False))
+                return 0
+            except (PermissionError, ValueError, json.JSONDecodeError) as exc:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "uri": args.uri,
+                            "error": type(exc).__name__,
+                            "message": str(exc),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 1
 
     return 2
