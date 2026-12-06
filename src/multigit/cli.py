@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import subprocess
 import sys
 
+from . import __version__
 from .forges import list_repositories
 from .layout import (
     clone_coordinate,
@@ -17,7 +19,9 @@ from .layout import (
     plan_migrate_legacy,
     scan_workspace,
     sync_repositories,
+    workspace_exec,
     workspace_path,
+    workspace_status,
 )
 from .lockerless_bridge import (
     build_lockerless_client,
@@ -50,11 +54,19 @@ def _strip_leading_dash_dash(args: list[str]) -> list[str]:
     return args[1:] if args and args[0] == "--" else list(args)
 
 
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("multigit")
+    except importlib.metadata.PackageNotFoundError:
+        return __version__
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="multigit",
         description="Multi-forge Git & Planfile CLI with PersonAuth login and Lockerless credential leases.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
     parser.add_argument("--config", help="Optional path to multigit-lockerless.json overrides.")
     parser.add_argument("--lockerless-url", help="Override Lockerless base URL (default: https://lockerless.com).")
 
@@ -138,6 +150,22 @@ def main(argv: list[str] | None = None) -> int:
 
     scan_p = ws_sub.add_parser("scan", help="Scan workspace root and classify [domain]/[org]/[project] vs legacy repos.")
     scan_p.add_argument("--root", default=".", help="Workspace root directory.")
+
+    st_p = ws_sub.add_parser("status", help="Inspect dirty/ahead/behind/worktree/lease state across workspace repos.")
+    st_p.add_argument("--root", default=".", help="Workspace root directory.")
+    st_p.add_argument("--domain", default=None, help="Filter by hosting domain.")
+    st_p.add_argument("--org", default=None, help="Filter by organization.")
+    st_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
+    st_p.add_argument("--dirty-only", action="store_true", help="Include only dirty repositories.")
+
+    wexec_p = ws_sub.add_parser("exec", help="Run a shell command across matching workspace repositories.")
+    wexec_p.add_argument("--root", default=".", help="Workspace root directory.")
+    wexec_p.add_argument("--domain", default=None, help="Filter by hosting domain.")
+    wexec_p.add_argument("--org", default=None, help="Filter by organization.")
+    wexec_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
+    wexec_p.add_argument("--dirty-only", action="store_true", help="Run only inside dirty repositories.")
+    wexec_p.add_argument("--fail-fast", action="store_true", help="Stop on first non-zero exit code.")
+    wexec_p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with --).")
 
     mig_p = ws_sub.add_parser("migrate-plan", help="Plan read-only migration from legacy <org>/<project> to [domain]/[org]/[project].")
     mig_p.add_argument("--from-root", required=True, help="Source workspace root.")
@@ -351,6 +379,34 @@ def main(argv: list[str] | None = None) -> int:
             items = scan_workspace(args.root)
             print(json.dumps({"ok": True, "root": str(args.root), "count": len(items), "repositories": items}, indent=2, ensure_ascii=False))
             return 0
+
+        if args.ws_cmd == "status":
+            st = workspace_status(
+                args.root,
+                domain=args.domain,
+                org=args.org,
+                only=args.only,
+                dirty_only=args.dirty_only,
+            )
+            print(json.dumps({"ok": True, **st}, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.ws_cmd == "exec":
+            cmd = _strip_leading_dash_dash(args.cmd)
+            if not cmd:
+                print("Missing command after --", file=sys.stderr)
+                return 2
+            res = workspace_exec(
+                args.root,
+                cmd,
+                domain=args.domain,
+                org=args.org,
+                only=args.only,
+                dirty_only=args.dirty_only,
+                fail_fast=args.fail_fast,
+            )
+            print(json.dumps({"ok": res["failed"] == 0, **res}, indent=2, ensure_ascii=False))
+            return 0 if res["failed"] == 0 else 1
 
         if args.ws_cmd == "migrate-plan":
             plan = plan_migrate_legacy(args.from_root, args.to_root, org=args.org, only=args.only)

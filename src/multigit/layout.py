@@ -202,6 +202,135 @@ def _active_leases(repo: Path) -> list[str]:
     return active
 
 
+def _filter_scanned_repos(
+    items: list[dict[str, Any]],
+    *,
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    only_set = {s.strip() for s in only if s and s.strip()} if only else set()
+    filtered: list[dict[str, Any]] = []
+    for item in items:
+        if domain is not None and item.get("domain") != domain:
+            continue
+        if org is not None and item.get("org") != org:
+            continue
+        if only_set:
+            candidates = {
+                item.get("relative_path", ""),
+                f"{item.get('org', '')}/{item.get('project', '')}",
+                item.get("project", ""),
+            }
+            if not (candidates & only_set):
+                continue
+        filtered.append(item)
+    return filtered
+
+
+def _changed_files_count(repo: Path) -> int:
+    """Count modified or untracked entries reported by git status --porcelain."""
+    out = _git_query(repo, "status", "--porcelain")
+    return sum(1 for line in out.splitlines() if line.strip())
+
+
+def _ahead_behind(repo: Path) -> tuple[int, int]:
+    """Return (ahead, behind) commit counts relative to upstream, or (0, 0) if unset."""
+    out = _git_query(repo, "rev-list", "--left-right", "--count", "@{u}...HEAD")
+    parts = out.split()
+    if len(parts) != 2:
+        return (0, 0)
+    try:
+        behind, ahead = int(parts[0]), int(parts[1])
+        return (ahead, behind)
+    except ValueError:
+        return (0, 0)
+
+
+def workspace_status(
+    root: str | Path,
+    *,
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+    dirty_only: bool = False,
+) -> dict[str, Any]:
+    """Inspect workspace repositories with dirty/ahead/behind/worktree/lease status."""
+    base = Path(root).expanduser().resolve()
+    scanned = _filter_scanned_repos(scan_workspace(base), domain=domain, org=org, only=only)
+    repos: list[dict[str, Any]] = []
+    for item in scanned:
+        rp = Path(item["path"])
+        changed = _changed_files_count(rp)
+        dirty = changed > 0
+        if dirty_only and not dirty:
+            continue
+        ahead, behind = _ahead_behind(rp)
+        repos.append(
+            {
+                **item,
+                "head_sha": _git_query(rp, "rev-parse", "--short", "HEAD"),
+                "changed_files": changed,
+                "dirty": dirty,
+                "ahead": ahead,
+                "behind": behind,
+                "worktrees": _count_worktrees(rp),
+                "active_leases": _active_leases(rp),
+            }
+        )
+    return {
+        "root": str(base),
+        "count": len(repos),
+        "dirty": sum(1 for r in repos if r["dirty"]),
+        "ahead": sum(1 for r in repos if r["ahead"] > 0),
+        "behind": sum(1 for r in repos if r["behind"] > 0),
+        "canonical": sum(1 for r in repos if r["layout"] == "domain-org-project"),
+        "legacy": sum(1 for r in repos if r["layout"] == "legacy-org-project"),
+        "repositories": repos,
+    }
+
+
+def workspace_exec(
+    root: str | Path,
+    cmd: list[str],
+    *,
+    domain: str | None = None,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+    dirty_only: bool = False,
+    fail_fast: bool = False,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Run a command inside matching workspace repositories."""
+    command = [str(part) for part in cmd]
+    if not command:
+        raise ValueError("Command must not be empty")
+    status = workspace_status(root, domain=domain, org=org, only=only, dirty_only=dirty_only)
+    results: list[dict[str, Any]] = []
+    for repo in status["repositories"]:
+        proc = runner(command, cwd=repo["path"], capture_output=True, text=True, check=False)
+        rc = int(proc.returncode)
+        results.append(
+            {
+                "path": repo["path"],
+                "relative_path": repo["relative_path"],
+                "returncode": rc,
+                "stdout": str(proc.stdout or ""),
+                "stderr": str(proc.stderr or ""),
+            }
+        )
+        if fail_fast and rc != 0:
+            break
+    return {
+        "root": status["root"],
+        "command": command,
+        "count": len(results),
+        "succeeded": sum(1 for r in results if r["returncode"] == 0),
+        "failed": sum(1 for r in results if r["returncode"] != 0),
+        "results": results,
+    }
+
+
 def plan_migrate_legacy(
     source_root: str | Path,
     target_root: str | Path,
@@ -210,19 +339,10 @@ def plan_migrate_legacy(
     only: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Read-only migration plan from <source_root>/<org>/<project> to <target_root>/<domain>/<org>/<project>."""
-    items = scan_workspace(source_root)
-    only_set = {s.strip() for s in only if s and s.strip()} if only else set()
+    legacy_items = [item for item in scan_workspace(source_root) if item["layout"] == "legacy-org-project"]
+    items = _filter_scanned_repos(legacy_items, org=org, only=only)
     plan: list[dict[str, Any]] = []
     for item in items:
-        if item["layout"] != "legacy-org-project":
-            continue
-        if org is not None and item["org"] != org:
-            continue
-        if only_set:
-            candidates = {item["relative_path"], f"{item['org']}/{item['project']}", item["project"]}
-            if not (candidates & only_set):
-                continue
-
         origin = item.get("origin", "")
         repo_path = Path(item["path"])
         wt_count = _count_worktrees(repo_path)

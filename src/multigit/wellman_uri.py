@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .layout import parse_coordinate, plan_migrate_legacy, scan_workspace, workspace_path
+from .layout import parse_coordinate, plan_migrate_legacy, scan_workspace, workspace_path, workspace_status
 from .providers import PROVIDERS
 
 SUPPORTED_URIS = (
@@ -20,7 +20,9 @@ SUPPORTED_URIS = (
     "proc://multigit/forges/list",
     "proc://multigit/workspace/resolve",
     "proc://multigit/workspace/scan",
+    "proc://multigit/workspace/status",
     "proc://multigit/workspace/migrate-plan",
+    "proc://multigit/repos/status",
 )
 FORBIDDEN_URIS = frozenset({"proc://uribus/brief/get"})
 URIBUS_PROFILE_SCHEMA = "wellmanifest.logs/uribus-autonomy-profile/v1"
@@ -195,6 +197,17 @@ def invoke_uri(
         elif uri == "proc://multigit/workspace/scan":
             scan_root = Path(str(data.get("root") or root)).expanduser().resolve()
             res = {"root": str(scan_root), "repositories": scan_workspace(scan_root)}
+        elif uri in ("proc://multigit/workspace/status", "proc://multigit/repos/status"):
+            scan_root = Path(str(data.get("root") or root)).expanduser().resolve()
+            raw_only = data.get("only")
+            only_list = list(raw_only) if isinstance(raw_only, (list, tuple, set)) else ([str(raw_only)] if raw_only else None)
+            res = workspace_status(
+                scan_root,
+                domain=data.get("domain"),
+                org=data.get("org"),
+                only=only_list,
+                dirty_only=bool(data.get("dirty_only", False)),
+            )
         elif uri == "proc://multigit/workspace/migrate-plan":
             from_root = Path(str(data.get("from_root") or root)).expanduser().resolve()
             to_root = Path(str(data.get("to_root") or root)).expanduser().resolve()
