@@ -25,10 +25,17 @@ from multigit.layout import (
 )
 from multigit.lockerless_bridge import (
     LockerlessClient,
+    LockerlessError,
     check_providers,
+    clear_vault_token,
+    connect_lockerless_share,
     lease_provider_env,
+    load_vault_token,
+    parse_share_input,
     planfile_leased_environment,
     resolve_lockerless_token,
+    save_vault_token,
+    vault_store_path,
 )
 from multigit.personauth import (
     PersonAuthDeviceClient,
@@ -85,6 +92,7 @@ class FakePersonAuthTransport:
 
 class FakeLockerlessTransport:
     def __init__(self) -> None:
+        self.e2e_shares: dict[str, str] = {}
         self.secrets = {
             "github": {
                 "name": "github",
@@ -129,7 +137,18 @@ class FakeLockerlessTransport:
         }
 
     def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
-        if headers.get("Authorization") not in {"Bearer lk_svc_test", "Bearer pa_tok_cli_999"}:
+        if method == "POST" and url.endswith("/api/v1/shares/open"):
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            tok = str(payload.get("token", ""))
+            if tok == "lk_shr_" + "1" * 40:
+                return 200, json.dumps({"ok": True, "mode": "server", "value": "lk_svc_shared_9999999999", "views_left": 0}).encode()
+            if tok in self.e2e_shares:
+                return 200, json.dumps({"ok": True, "mode": "e2e", "ciphertext": self.e2e_shares[tok], "views_left": 0}).encode()
+            if tok == "lk_shr_" + "2" * 40:
+                return 200, json.dumps({"ok": True, "mode": "e2e", "ciphertext": "dummy_ct", "views_left": 0}).encode()
+            return 404, json.dumps({"ok": False, "error": "share_not_found"}).encode()
+
+        if headers.get("Authorization") not in {"Bearer lk_svc_test", "Bearer lk_svc_shared_9999999999", "Bearer pa_tok_cli_999"}:
             return 401, json.dumps({"ok": False, "error": "unauthorized"}).encode()
 
         if method == "GET" and url.endswith("/api/v1/secrets"):
@@ -211,12 +230,109 @@ class LockerlessAndPlanfileTests(unittest.TestCase):
     def test_resolve_lockerless_token_priority(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             auth_file = Path(tmp) / "auth.json"
+            vault_file = Path(tmp) / "vault.json"
             save_token({"access_token": "pa_tok_cli_999"}, path=auth_file)
+            save_vault_token({"token": "lk_svc_vault_888888"}, path=vault_file)
+            self.assertEqual(stat.S_IMODE(vault_file.stat().st_mode), 0o600)
             with mock.patch.dict(os.environ, {"LOCKERLESS_TOKEN": "lk_svc_env"}, clear=False):
-                self.assertEqual(resolve_lockerless_token("explicit_1", auth_path=auth_file), "explicit_1")
-                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file), "lk_svc_env")
+                self.assertEqual(resolve_lockerless_token("explicit_1", auth_path=auth_file, vault_path=vault_file), "explicit_1")
+                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file, vault_path=vault_file), "lk_svc_env")
             with mock.patch.dict(os.environ, {"LOCKERLESS_TOKEN": ""}, clear=False):
-                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file), "pa_tok_cli_999")
+                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file, vault_path=vault_file), "lk_svc_vault_888888")
+                self.assertTrue(clear_vault_token(vault_file))
+                self.assertIsNone(load_vault_token(vault_file))
+                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file, vault_path=vault_file), "pa_tok_cli_999")
+
+    def test_connect_share_server_direct_e2e_and_cli(self) -> None:
+        share_id = "lk_shr_" + "1" * 40
+        parsed_srv = parse_share_input(f"https://lockerless.com/s#{share_id}")
+        self.assertEqual(parsed_srv, {"kind": "share", "share_id": share_id, "e2e_key": "", "e2e_iv": ""})
+
+        parsed_e2e = parse_share_input(f"https://lockerless.com/s#lk_shr_{'2'*40}.v1.abcKey.defIv")
+        self.assertEqual(parsed_e2e["e2e_key"], "abcKey")
+        self.assertEqual(parsed_e2e["e2e_iv"], "defIv")
+
+        parsed_dir = parse_share_input("lk_svc_shared_9999999999")
+        self.assertEqual(parsed_dir, {"kind": "direct", "token": "lk_svc_shared_9999999999"})
+
+        with self.assertRaises(ValueError):
+            parse_share_input("https://lockerless.com/not-a-share")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault_file = Path(tmp) / "vault.json"
+            res_srv = connect_lockerless_share(
+                f"https://lockerless.com/s#{share_id}",
+                base_url="https://lockerless.com",
+                transport=self.transport,
+                vault_path=vault_file,
+            )
+            self.assertTrue(res_srv["connected"])
+            self.assertEqual(res_srv["mode"], "server")
+            self.assertEqual(res_srv["entries_total"], 8)
+            self.assertNotIn("99999999", json.dumps(res_srv))
+            self.assertEqual(stat.S_IMODE(vault_file.stat().st_mode), 0o600)
+            loaded = load_vault_token(vault_file)
+            assert loaded is not None
+            self.assertEqual(loaded["token"], "lk_svc_shared_9999999999")
+
+            # Missing E2E key raises LockerlessError
+            with self.assertRaises(LockerlessError):
+                connect_lockerless_share(
+                    f"lk_shr_{'2'*40}",
+                    base_url="https://lockerless.com",
+                    transport=self.transport,
+                    vault_path=vault_file,
+                )
+
+            # Test real AES-256-GCM mode=e2e when cryptography is installed
+            try:
+                import base64
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore
+
+                key = os.urandom(32)
+                iv = os.urandom(12)
+                ct = AESGCM(key).encrypt(iv, b"lk_svc_shared_9999999999", None)
+                e2e_id = "lk_shr_" + "3" * 40
+                self.transport.e2e_shares[e2e_id] = base64.urlsafe_b64encode(ct).decode().rstrip("=")
+                k_b64 = base64.urlsafe_b64encode(key).decode().rstrip("=")
+                iv_b64 = base64.urlsafe_b64encode(iv).decode().rstrip("=")
+                res_e2e = connect_lockerless_share(
+                    f"https://lockerless.com/s#{e2e_id}.v1.{k_b64}.{iv_b64}",
+                    base_url="https://lockerless.com",
+                    transport=self.transport,
+                    vault_path=vault_file,
+                )
+                self.assertEqual(res_e2e["mode"], "e2e")
+                self.assertEqual(res_e2e["entries_total"], 8)
+            except ImportError:
+                pass
+
+            # CLI connect-share --stdin, status, disconnect
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp, "LOCKERLESS_TOKEN": ""}, clear=False), mock.patch(
+                "multigit.cli.connect_lockerless_share",
+                side_effect=lambda raw, base_url=None: connect_lockerless_share(
+                    raw, base_url=base_url, transport=self.transport, vault_path=vault_store_path()
+                ),
+            ):
+                buf_conn = io.StringIO()
+                with mock.patch.object(cli.sys, "stdin", io.StringIO("lk_svc_shared_9999999999\n")), redirect_stdout(buf_conn):
+                    rc_c = cli.main(["vault", "connect-share", "--stdin"])
+                self.assertEqual(rc_c, 0)
+                self.assertTrue(json.loads(buf_conn.getvalue())["connected"])
+
+                buf_stat = io.StringIO()
+                with redirect_stdout(buf_stat):
+                    rc_s = cli.main(["vault", "status"])
+                self.assertEqual(rc_s, 0)
+                stat_data = json.loads(buf_stat.getvalue())
+                self.assertTrue(stat_data["configured"])
+                self.assertEqual(stat_data["source"], "vault.json")
+
+                buf_disc = io.StringIO()
+                with redirect_stdout(buf_disc):
+                    rc_d = cli.main(["vault", "disconnect"])
+                self.assertEqual(rc_d, 0)
+                self.assertTrue(json.loads(buf_disc.getvalue())["removed"])
 
     def test_check_and_lease_all_seven_plus_multi_account(self) -> None:
         report = check_providers(self.client, ["github", "gitlab", "onedev", "gitea", "bitbucket", "jira", "linear"])

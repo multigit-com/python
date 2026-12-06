@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 
@@ -19,8 +20,12 @@ from .layout import (
 from .lockerless_bridge import (
     build_lockerless_client,
     check_providers,
+    clear_vault_token,
+    connect_lockerless_share,
     lease_provider_env,
+    load_vault_token,
     planfile_leased_environment,
+    resolve_lockerless_token,
 )
 from .personauth import (
     DEFAULT_CLIENT_ID,
@@ -71,6 +76,13 @@ def main(argv: list[str] | None = None) -> int:
 
     doctor_p = vault_sub.add_parser("doctor", help="Check Lockerless entries without revealing secrets.")
     doctor_p.add_argument("--providers", default=",".join(PROVIDERS.keys()))
+
+    conn_p = vault_sub.add_parser("connect-share", help="Connect a Lockerless one-time share link (share.open) or service token.")
+    conn_p.add_argument("target", nargs="?", help="Share URL (https://lockerless.com/s#lk_shr_...) or lk_svc_... token.")
+    conn_p.add_argument("--stdin", action="store_true", help="Read share URL or token from stdin instead of argv.")
+
+    vault_sub.add_parser("status", help="Show active Lockerless token source without revealing secret values.")
+    vault_sub.add_parser("disconnect", help="Remove locally saved Lockerless vault token (vault.json).")
 
     # planfile
     pf_p = sub.add_parser("planfile", help="Run `planfile` with short-lived Lockerless credential leases.")
@@ -199,6 +211,41 @@ def main(argv: list[str] | None = None) -> int:
             client = build_lockerless_client(base_url=args.lockerless_url)
             report = check_providers(client, _parse_providers(args.providers), overrides=overrides)
             print(json.dumps({"ok": True, "providers": report}, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.vault_cmd == "connect-share":
+            raw_target = sys.stdin.read().strip() if args.stdin else (args.target or "").strip()
+            if not raw_target:
+                print("Missing share URL or token (pass positional argument or --stdin).", file=sys.stderr)
+                return 2
+            res = connect_lockerless_share(raw_target, base_url=args.lockerless_url)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.vault_cmd == "status":
+            env_tok = os.environ.get("LOCKERLESS_TOKEN", "").strip()
+            saved_vault = load_vault_token()
+            resolved = resolve_lockerless_token()
+            source = "env" if env_tok else ("vault.json" if saved_vault else ("auth.json" if resolved else "none"))
+            prefix = (resolved[:10] + "…") if resolved else None
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "configured": bool(resolved),
+                        "source": source,
+                        "token_prefix": prefix,
+                        "vault_file_present": bool(saved_vault),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if args.vault_cmd == "disconnect":
+            removed = clear_vault_token()
+            print(json.dumps({"ok": True, "disconnected": True, "removed": removed}, indent=2, ensure_ascii=False))
             return 0
 
     if args.group in ("planfile", "exec"):
