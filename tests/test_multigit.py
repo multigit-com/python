@@ -1,18 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from local.load_api_token import load_api_token
 from multigit import cli
 from multigit.forges import list_repositories
+from multigit.layout import (
+    parse_coordinate,
+    plan_migrate_legacy,
+    scan_workspace,
+    sync_repositories,
+    workspace_path,
+)
 from multigit.lockerless_bridge import (
     LockerlessClient,
     check_providers,
@@ -315,15 +325,102 @@ class ForgesTests(unittest.TestCase):
 
         gh = list_repositories("github", "gh_tok", "https://api.github.com", org="multigit-com", transport=forge_transport)
         self.assertEqual(gh[0]["full_name"], "multigit-com/www")
+        self.assertEqual(gh[0]["domain"], "github.com")
+        self.assertEqual(gh[0]["org"], "multigit-com")
+        self.assertEqual(gh[0]["project"], "www")
+        self.assertEqual(gh[0]["canonical_path"], "github.com/multigit-com/www")
         self.assertFalse(gh[0]["private"])
 
         gl = list_repositories("gitlab", "gl_tok", "https://gitlab.com", org="team", transport=forge_transport)
         self.assertEqual(gl[0]["full_name"], "team/core")
+        self.assertEqual(gl[0]["canonical_path"], "gitlab.com/team/core")
         self.assertTrue(gl[0]["private"])
 
         gt = list_repositories("gitea", "gt_tok", "https://gitea.local", transport=forge_transport)
         self.assertEqual(gt[0]["full_name"], "ops/infra")
+        self.assertEqual(gt[0]["canonical_path"], "gitea.local/ops/infra")
         self.assertTrue(gt[0]["private"])
+
+
+class LayoutTests(unittest.TestCase):
+    def test_parse_coordinate_and_reject_traversal(self) -> None:
+        c1 = parse_coordinate("github.com/multigit-com/www")
+        self.assertEqual((c1.domain, c1.org, c1.project), ("github.com", "multigit-com", "www"))
+        self.assertEqual(c1.lockerless_origin, "https://api.github.com")
+
+        c2 = parse_coordinate("git@gitlab.com:team/subgroup/core.git")
+        self.assertEqual((c2.domain, c2.org, c2.project), ("gitlab.com", "team/subgroup", "core"))
+        self.assertEqual(c2.detected_provider, "gitlab")
+
+        c3 = parse_coordinate("https://gitea.local:3000/ops/infra.git")
+        self.assertEqual((c3.domain, c3.org, c3.project), ("gitea.local", "ops", "infra"))
+        self.assertEqual(c3.lockerless_origin, "https://gitea.local")
+
+        self.assertEqual(workspace_path("/tmp/repos", c2), Path("/tmp/repos/gitlab.com/team/subgroup/core"))
+
+        for bad in ("github.com/../etc/passwd", "github.com/org", "", "http://bad\\path/org/repo"):
+            with self.assertRaises(ValueError):
+                parse_coordinate(bad)
+
+    def test_scan_workspace_migrate_plan_and_sync_repositories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            canonical_repo = ws / "github.com" / "multigit-com" / "www"
+            legacy_repo = ws / "legacy-org" / "app1"
+            canonical_repo.mkdir(parents=True)
+            legacy_repo.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(canonical_repo)], check=True)
+            subprocess.run(["git", "-C", str(canonical_repo), "remote", "add", "origin", "git@github.com:multigit-com/www.git"], check=True)
+            subprocess.run(["git", "init", "-q", str(legacy_repo)], check=True)
+            subprocess.run(["git", "-C", str(legacy_repo), "remote", "add", "origin", "https://gitlab.com/legacy-org/app1.git"], check=True)
+
+            scanned = scan_workspace(ws)
+            by_rel = {r["relative_path"]: r for r in scanned}
+            self.assertEqual(by_rel["github.com/multigit-com/www"]["layout"], "domain-org-project")
+            self.assertEqual(by_rel["legacy-org/app1"]["layout"], "legacy-org-project")
+
+            plan = plan_migrate_legacy(ws, ws)
+            self.assertEqual(len(plan), 1)
+            self.assertEqual(plan[0]["canonical_path"], "gitlab.com/legacy-org/app1")
+            self.assertEqual(plan[0]["status"], "ready")
+
+            repos_input = [
+                {"canonical_path": "github.com/multigit-com/www", "ssh_url": "git@github.com:multigit-com/www.git", "clone_url": "https://github.com/multigit-com/www.git"},
+                {"canonical_path": "gitlab.com/legacy-org/app1", "ssh_url": "git@gitlab.com:legacy-org/app1.git", "clone_url": "https://gitlab.com/legacy-org/app1.git"},
+            ]
+            dry = sync_repositories(ws, repos_input, use_ssh=True, dry_run=True)
+            self.assertEqual(dry[0]["action"], "fetch")
+            self.assertEqual(dry[1]["action"], "clone")
+            self.assertFalse((ws / "gitlab.com/legacy-org/app1").exists())
+
+            ran_cmds: list[list[str]] = []
+            applied = sync_repositories(ws, repos_input, use_ssh=False, dry_run=False, runner=lambda cmd, check=True: ran_cmds.append(cmd))
+            self.assertTrue(all(a["executed"] for a in applied))
+            self.assertEqual(ran_cmds[0], ["git", "-C", str(canonical_repo), "fetch", "--prune"])
+            self.assertEqual(ran_cmds[1], ["git", "clone", "https://gitlab.com/legacy-org/app1.git", str(ws / "gitlab.com/legacy-org/app1")])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["workspace", "resolve", "https://gitlab.com/team/core.git", "--root", str(ws)])
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["canonical_path"], "gitlab.com/team/core")
+            self.assertEqual(res["local_path"], str(ws / "gitlab.com/team/core"))
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli.main(["workspace", "scan", "--root", str(ws)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(json.loads(buf2.getvalue())["count"], 2)
+
+            fake_client = LockerlessClient(base_url="https://lockerless.com", token="lk_svc_test", transport=FakeLockerlessTransport())
+            buf3 = io.StringIO()
+            with mock.patch("multigit.cli.build_lockerless_client", return_value=fake_client), mock.patch(
+                "multigit.cli.list_repositories", return_value=repos_input
+            ), redirect_stdout(buf3):
+                rc3 = cli.main(["repos", "sync", "--provider", "github", "--root", str(ws), "--dry-run"])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(json.loads(buf3.getvalue())["count"], 2)
 
 
 if __name__ == "__main__":

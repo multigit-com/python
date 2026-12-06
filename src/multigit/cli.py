@@ -9,6 +9,13 @@ import subprocess
 import sys
 
 from .forges import list_repositories
+from .layout import (
+    parse_coordinate,
+    plan_migrate_legacy,
+    scan_workspace,
+    sync_repositories,
+    workspace_path,
+)
 from .lockerless_bridge import (
     build_lockerless_client,
     check_providers,
@@ -90,6 +97,29 @@ def main(argv: list[str] | None = None) -> int:
     list_p.add_argument("--provider", required=True, help="Provider or profile name (e.g. github, gitlab, gitea).")
     list_p.add_argument("--org", default=None, help="Optional organization or group name.")
     list_p.add_argument("--ttl", type=int, default=60)
+
+    sync_p = repos_sub.add_parser("sync", help="Clone or fetch repositories into <root>/<domain>/<org>/<project>.")
+    sync_p.add_argument("--provider", required=True, help="Provider or profile name (e.g. github, gitlab, gitea).")
+    sync_p.add_argument("--org", default=None, help="Optional organization or group name.")
+    sync_p.add_argument("--root", default=".", help="Workspace root directory.")
+    sync_p.add_argument("--https", action="store_true", help="Prefer HTTPS clone_url instead of ssh_url.")
+    sync_p.add_argument("--dry-run", action="store_true", help="Show clone/fetch plan without writing to disk.")
+    sync_p.add_argument("--ttl", type=int, default=60)
+
+    # workspace ([domain]/[org]/[project])
+    ws_p = sub.add_parser("workspace", help="Manage [domain]/[org]/[project] workspace layout.")
+    ws_sub = ws_p.add_subparsers(dest="ws_cmd", required=True)
+
+    res_p = ws_sub.add_parser("resolve", help="Resolve remote URL or domain/org/project into canonical layout.")
+    res_p.add_argument("target", help="Remote URL (HTTPS/SSH) or <domain>/<org>/<project>.")
+    res_p.add_argument("--root", default=".", help="Workspace root directory.")
+
+    scan_p = ws_sub.add_parser("scan", help="Scan workspace root and classify [domain]/[org]/[project] vs legacy repos.")
+    scan_p.add_argument("--root", default=".", help="Workspace root directory.")
+
+    mig_p = ws_sub.add_parser("migrate-plan", help="Plan read-only migration from legacy <org>/<project> to [domain]/[org]/[project].")
+    mig_p.add_argument("--from-root", required=True, help="Source workspace root.")
+    mig_p.add_argument("--to-root", required=True, help="Target workspace root.")
 
     args = parser.parse_args(argv)
     overrides = load_provider_overrides(args.config)
@@ -189,20 +219,56 @@ def main(argv: list[str] | None = None) -> int:
         ) as (env, _receipts):
             return subprocess.run(cmd, env=env).returncode
 
-    if args.group == "repos" and args.repos_cmd == "list":
+    if args.group == "repos" and args.repos_cmd in ("list", "sync"):
         specs = resolve_provider_specs([args.provider], overrides=overrides)
         spec, _, origin = specs[0]
         client = build_lockerless_client(base_url=args.lockerless_url)
         env_updates, _ = lease_provider_env(
             client,
             [args.provider],
-            purpose="multigit repos list",
+            purpose=f"multigit repos {args.repos_cmd}",
             ttl=args.ttl,
             overrides=overrides,
         )
         token_var = next((b.env_var for b in spec.fields if b.field == "api_key"), spec.fields[-1].env_var)
         repos = list_repositories(spec.id, env_updates[token_var], origin, org=args.org)
-        print(json.dumps({"ok": True, "provider": spec.id, "count": len(repos), "repositories": repos}, indent=2, ensure_ascii=False))
+        if args.repos_cmd == "list":
+            print(json.dumps({"ok": True, "provider": spec.id, "count": len(repos), "repositories": repos}, indent=2, ensure_ascii=False))
+            return 0
+        actions = sync_repositories(args.root, repos, use_ssh=not args.https, dry_run=args.dry_run)
+        print(json.dumps({"ok": True, "provider": spec.id, "root": str(args.root), "count": len(actions), "actions": actions}, indent=2, ensure_ascii=False))
         return 0
+
+    if args.group == "workspace":
+        if args.ws_cmd == "resolve":
+            coord = parse_coordinate(args.target)
+            local = workspace_path(args.root, coord)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "domain": coord.domain,
+                        "org": coord.org,
+                        "project": coord.project,
+                        "canonical_path": coord.canonical_path,
+                        "local_path": str(local),
+                        "provider": coord.detected_provider,
+                        "lockerless_origin": coord.lockerless_origin,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if args.ws_cmd == "scan":
+            items = scan_workspace(args.root)
+            print(json.dumps({"ok": True, "root": str(args.root), "count": len(items), "repositories": items}, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.ws_cmd == "migrate-plan":
+            plan = plan_migrate_legacy(args.from_root, args.to_root)
+            print(json.dumps({"ok": True, "from_root": args.from_root, "to_root": args.to_root, "count": len(plan), "plan": plan}, indent=2, ensure_ascii=False))
+            return 0
 
     return 2

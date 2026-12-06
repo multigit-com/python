@@ -9,6 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .layout import parse_coordinate
+
 Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, bytes]]
 _MAX_RESPONSE = 2_097_152
 
@@ -87,25 +89,29 @@ def list_repositories(
         if not isinstance(item, dict):
             continue
         if prov == "gitlab":
-            out.append(
-                {
-                    "provider": "gitlab",
-                    "full_name": str(item.get("path_with_namespace") or item.get("name") or ""),
-                    "clone_url": str(item.get("http_url_to_repo") or ""),
-                    "ssh_url": str(item.get("ssh_url_to_repo") or ""),
-                    "private": str(item.get("visibility") or "") != "public",
-                    "default_branch": str(item.get("default_branch") or "main"),
-                }
-            )
+            clone_url = str(item.get("http_url_to_repo") or "")
+            ssh_url = str(item.get("ssh_url_to_repo") or "")
+            full_name = str(item.get("path_with_namespace") or item.get("name") or "")
+            private = str(item.get("visibility") or "") != "public"
         else:
-            out.append(
-                {
-                    "provider": prov,
-                    "full_name": str(item.get("full_name") or item.get("name") or ""),
-                    "clone_url": str(item.get("clone_url") or ""),
-                    "ssh_url": str(item.get("ssh_url") or ""),
-                    "private": bool(item.get("private", False)),
-                    "default_branch": str(item.get("default_branch") or "main"),
-                }
-            )
+            clone_url = str(item.get("clone_url") or "")
+            ssh_url = str(item.get("ssh_url") or "")
+            full_name = str(item.get("full_name") or item.get("name") or "")
+            private = bool(item.get("private", False))
+
+        coord = parse_coordinate(clone_url or ssh_url or f"{urlsplit(base).hostname}/{full_name}")
+        out.append(
+            {
+                "provider": prov,
+                "domain": coord.domain,
+                "org": coord.org,
+                "project": coord.project,
+                "canonical_path": coord.canonical_path,
+                "full_name": full_name,
+                "clone_url": clone_url,
+                "ssh_url": ssh_url,
+                "private": private,
+                "default_branch": str(item.get("default_branch") or "main"),
+            }
+        )
     return out

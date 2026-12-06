@@ -29,10 +29,15 @@ multigit vault doctor
 multigit planfile --providers github,gitlab,onedev,gitea,jira --ticket PLF-123 \
   -- sync onedev --direction from
 
-# Listowanie repozytoriów z wybranego providera
+# Listowanie i synchronizacja repozytoriów w strukturze [domain]/[org]/[project]
 multigit repos list --provider github --org multigit-com
 multigit repos list --provider gitlab
-multigit repos list --provider gitea
+multigit repos sync --provider gitlab --root ~/repos --dry-run
+
+# Narzędzia układu katalogów [domain]/[org]/[project]
+multigit workspace resolve https://gitlab.com/team/core.git --root ~/repos
+multigit workspace scan --root ~/repos
+multigit workspace migrate-plan --from-root ~/github --to-root ~/repos
 ```
 
 ## Testy
