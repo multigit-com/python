@@ -182,6 +182,21 @@ class MultiGitUriBusTests(unittest.TestCase):
         finally:
             _cleanup_recovery_dir(td)
 
+    def test_layout_srp_split_and_uribus_profile(self) -> None:
+        from multigit import layout, layout_coords, layout_ops
+
+        self.assertIs(layout.parse_coordinate, layout_coords.parse_coordinate)
+        self.assertIs(layout.workspace_status, layout_ops.workspace_status)
+        pkg_dir = Path(layout.__file__).resolve().parent
+        self.assertLessEqual(len((pkg_dir / "layout.py").read_text(encoding="utf-8").splitlines()), 280)
+        self.assertLessEqual(len((pkg_dir / "layout_coords.py").read_text(encoding="utf-8").splitlines()), 230)
+        self.assertLessEqual(len((pkg_dir / "layout_ops.py").read_text(encoding="utf-8").splitlines()), 280)
+
+        profile = Path(__file__).resolve().parents[1] / ".governance" / "uribus-autonomy.profile.v1.json"
+        self.assertTrue(profile.is_file())
+        data = json.loads(profile.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], "wellmanifest.logs/uribus-autonomy-profile/v1")
+
 
 if __name__ == "__main__":
     unittest.main()
