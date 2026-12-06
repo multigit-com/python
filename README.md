@@ -47,6 +47,8 @@ multigit workspace resolve https://gitlab.com/team/core.git --root ~/repos
 multigit workspace clone git@gitlab.com:team/core.git --root ~/repos
 multigit workspace scan --root ~/repos
 multigit workspace status --root ~/repos --dirty-only
+multigit workspace fetch --root ~/repos
+multigit workspace pull --root ~/repos   # --ff-only, pomija dirty i aktywne lease'y
 multigit workspace exec --root ~/repos --org multigit-com -- git status --short
 multigit workspace migrate-plan --from-root ~/github --to-root ~/repos --org multigit-com
 # Fail-closed migracja ze starszego układu <org>/<project> (blokuje aktywne worktree i .subactor/leases/*.json)

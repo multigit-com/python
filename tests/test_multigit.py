@@ -14,7 +14,16 @@ from pathlib import Path
 from unittest import mock
 
 from local.load_api_token import load_api_token
-from multigit import cli, clone_coordinate, execute_migrate_legacy, workspace_exec, workspace_status
+from multigit import (
+    cli,
+    clone_coordinate,
+    execute_migrate_legacy,
+    inspect_planfile_repos,
+    workspace_exec,
+    workspace_fetch,
+    workspace_pull,
+    workspace_status,
+)
 from multigit.forges import list_repositories
 from multigit.layout import (
     parse_coordinate,
@@ -816,6 +825,131 @@ class LayoutTests(unittest.TestCase):
                 cli.main(["--version"])
             self.assertEqual(sys_exit.exception.code, 0)
             self.assertIn("multigit", buf_ver.getvalue())
+
+    def test_workspace_fetch_pull_and_planfile_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bare_clean = base / "remotes" / "clean.git"
+            bare_dirty = base / "remotes" / "dirty.git"
+            bare_leased = base / "remotes" / "leased.git"
+            ws = base / "ws"
+            ws.mkdir()
+
+            def init_bare_with_clone(bare: Path, target: Path) -> None:
+                bare.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True)
+                seed = base / "seed" / bare.stem
+                seed.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+                subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+                subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+                (seed / "README.md").write_text("# base\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True)
+                subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "base"], check=True)
+                subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", str(bare)], check=True)
+                subprocess.run(["git", "-C", str(seed), "push", "-q", "-u", "origin", "main"], check=True)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "clone", "-q", str(bare), str(target)], check=True)
+                subprocess.run(["git", "-C", str(target), "config", "user.email", "test@example.com"], check=True)
+                subprocess.run(["git", "-C", str(target), "config", "user.name", "Test"], check=True)
+
+            clean_repo = ws / "github.com/orgA/clean-repo"
+            dirty_repo = ws / "github.com/orgA/dirty-repo"
+            leased_repo = ws / "github.com/orgA/leased-repo"
+            init_bare_with_clone(bare_clean, clean_repo)
+            init_bare_with_clone(bare_dirty, dirty_repo)
+            init_bare_with_clone(bare_leased, leased_repo)
+
+            # Local repo without origin
+            no_origin = ws / "github.com/orgA/no-origin"
+            no_origin.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(no_origin)], check=True)
+
+            # Advance upstream for clean-repo via seed clone
+            seed_clean = base / "seed" / bare_clean.stem
+            (seed_clean / "UPSTREAM.md").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed_clean), "add", "UPSTREAM.md"], check=True)
+            subprocess.run(["git", "-C", str(seed_clean), "commit", "-q", "-m", "v2"], check=True)
+            subprocess.run(["git", "-C", str(seed_clean), "push", "-q", "origin", "main"], check=True)
+
+            # Make dirty-repo dirty and leased-repo leased (with .subactor/ ignored so repo stays clean)
+            (dirty_repo / "DIRTY.md").write_text("wip\n", encoding="utf-8")
+            (leased_repo / ".gitignore").write_text(".subactor/\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(leased_repo), "add", ".gitignore"], check=True)
+            subprocess.run(["git", "-C", str(leased_repo), "commit", "-q", "-m", "ignore subactor"], check=True)
+            (leased_repo / ".subactor" / "leases").mkdir(parents=True)
+            (leased_repo / ".subactor" / "leases" / "ticket-9.json").write_text(
+                json.dumps({"status": "active"}), encoding="utf-8"
+            )
+            (clean_repo / "onedev.planfile.yaml").write_text("integrations: {}\n", encoding="utf-8")
+            (clean_repo / ".planfile").mkdir()
+            (clean_repo / "project" / "ticket-001").mkdir(parents=True)
+            (clean_repo / "project" / "TICKETS.md").write_text("# Tickets\n", encoding="utf-8")
+
+            # Add Planfile config cleanly as untracked vs check status -> wait: keep clean-repo clean for pull test!
+            # Remove untracked Planfile files temporarily, test fetch+pull, then test inspect_planfile_repos.
+            import shutil
+
+            (clean_repo / "onedev.planfile.yaml").unlink()
+            shutil.rmtree(clean_repo / ".planfile")
+            shutil.rmtree(clean_repo / "project")
+
+            # 1. workspace_fetch dry_run & real fetch
+            dry_f = workspace_fetch(ws, dry_run=True)
+            by_rel_f = {r["relative_path"]: r for r in dry_f["results"]}
+            self.assertEqual(by_rel_f["github.com/orgA/no-origin"]["status"], "skipped_no_origin")
+            self.assertEqual(by_rel_f["github.com/orgA/clean-repo"]["status"], "planned")
+
+            real_f = workspace_fetch(ws, dry_run=False)
+            self.assertEqual(real_f["fetched"], 3)
+            self.assertEqual(real_f["skipped"], 1)
+            self.assertEqual(real_f["failed"], 0)
+
+            # 2. workspace_pull fail-closed guards & real ff-only pull
+            dry_p = workspace_pull(ws, dry_run=True)
+            by_rel_p = {r["relative_path"]: r for r in dry_p["results"]}
+            self.assertEqual(by_rel_p["github.com/orgA/clean-repo"]["status"], "planned")
+            self.assertEqual(by_rel_p["github.com/orgA/dirty-repo"]["status"], "skipped_dirty")
+            self.assertEqual(by_rel_p["github.com/orgA/leased-repo"]["status"], "blocked_active_lease")
+            self.assertEqual(by_rel_p["github.com/orgA/no-origin"]["status"], "skipped_no_origin")
+
+            real_p = workspace_pull(ws, dry_run=False)
+            self.assertEqual(real_p["pulled"], 1)
+            self.assertEqual(real_p["skipped"], 2)
+            self.assertEqual(real_p["blocked"], 1)
+            self.assertEqual(real_p["failed"], 0)
+            self.assertTrue((clean_repo / "UPSTREAM.md").is_file())
+
+            # 3. inspect_planfile_repos discovery
+            (clean_repo / "onedev.planfile.yaml").write_text("integrations: {}\n", encoding="utf-8")
+            (clean_repo / ".planfile").mkdir()
+            (clean_repo / "project" / "ticket-001").mkdir(parents=True)
+            (clean_repo / "project" / "TICKETS.md").write_text("# Tickets\n", encoding="utf-8")
+
+            pf = inspect_planfile_repos(ws)
+            self.assertEqual(pf["count"], 4)
+            self.assertEqual(pf["planfile_enabled"], 1)
+            pf_by_rel = {r["relative_path"]: r for r in pf["repositories"]}
+            clean_pf = pf_by_rel["github.com/orgA/clean-repo"]
+            self.assertTrue(clean_pf["planfile_enabled"])
+            self.assertEqual(clean_pf["planfile_configs"], ["onedev.planfile.yaml"])
+            self.assertTrue(clean_pf["has_planfile_dir"])
+            self.assertEqual(clean_pf["tickets_index"], "project/TICKETS.md")
+            self.assertEqual(clean_pf["ticket_dirs_count"], 1)
+            self.assertFalse(pf_by_rel["github.com/orgA/dirty-repo"]["planfile_enabled"])
+
+            # 4. CLI fetch & pull dispatch
+            buf_f = io.StringIO()
+            with redirect_stdout(buf_f):
+                rc_f = cli.main(["workspace", "fetch", "--root", str(ws), "--only", "clean-repo", "--dry-run"])
+            self.assertEqual(rc_f, 0)
+            self.assertEqual(json.loads(buf_f.getvalue())["planned"], 1)
+
+            buf_p = io.StringIO()
+            with redirect_stdout(buf_p):
+                rc_p = cli.main(["workspace", "pull", "--root", str(ws), "--only", "leased-repo"])
+            self.assertEqual(rc_p, 0)
+            self.assertEqual(json.loads(buf_p.getvalue())["blocked"], 1)
 
 
 if __name__ == "__main__":

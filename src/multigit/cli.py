@@ -20,7 +20,9 @@ from .layout import (
     scan_workspace,
     sync_repositories,
     workspace_exec,
+    workspace_fetch,
     workspace_path,
+    workspace_pull,
     workspace_status,
 )
 from .lockerless_bridge import (
@@ -166,6 +168,23 @@ def main(argv: list[str] | None = None) -> int:
     wexec_p.add_argument("--dirty-only", action="store_true", help="Run only inside dirty repositories.")
     wexec_p.add_argument("--fail-fast", action="store_true", help="Stop on first non-zero exit code.")
     wexec_p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with --).")
+
+    fetch_p = ws_sub.add_parser("fetch", help="Fetch origin remotes across matching workspace repositories.")
+    fetch_p.add_argument("--root", default=".", help="Workspace root directory.")
+    fetch_p.add_argument("--domain", default=None, help="Filter by hosting domain.")
+    fetch_p.add_argument("--org", default=None, help="Filter by organization.")
+    fetch_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
+    fetch_p.add_argument("--no-prune", action="store_true", help="Do not pass --prune to git fetch.")
+    fetch_p.add_argument("--dry-run", action="store_true", help="Show fetch plan without executing git fetch.")
+    fetch_p.add_argument("--fail-fast", action="store_true", help="Stop on first non-zero exit code.")
+
+    pull_p = ws_sub.add_parser("pull", help="Fail-closed git pull --ff-only across clean, unleased workspace repositories.")
+    pull_p.add_argument("--root", default=".", help="Workspace root directory.")
+    pull_p.add_argument("--domain", default=None, help="Filter by hosting domain.")
+    pull_p.add_argument("--org", default=None, help="Filter by organization.")
+    pull_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
+    pull_p.add_argument("--dry-run", action="store_true", help="Show pull plan without executing git pull.")
+    pull_p.add_argument("--fail-fast", action="store_true", help="Stop on first non-zero exit code.")
 
     mig_p = ws_sub.add_parser("migrate-plan", help="Plan read-only migration from legacy <org>/<project> to [domain]/[org]/[project].")
     mig_p.add_argument("--from-root", required=True, help="Source workspace root.")
@@ -403,6 +422,31 @@ def main(argv: list[str] | None = None) -> int:
                 org=args.org,
                 only=args.only,
                 dirty_only=args.dirty_only,
+                fail_fast=args.fail_fast,
+            )
+            print(json.dumps({"ok": res["failed"] == 0, **res}, indent=2, ensure_ascii=False))
+            return 0 if res["failed"] == 0 else 1
+
+        if args.ws_cmd == "fetch":
+            res = workspace_fetch(
+                args.root,
+                domain=args.domain,
+                org=args.org,
+                only=args.only,
+                prune=not args.no_prune,
+                dry_run=args.dry_run,
+                fail_fast=args.fail_fast,
+            )
+            print(json.dumps({"ok": res["failed"] == 0, **res}, indent=2, ensure_ascii=False))
+            return 0 if res["failed"] == 0 else 1
+
+        if args.ws_cmd == "pull":
+            res = workspace_pull(
+                args.root,
+                domain=args.domain,
+                org=args.org,
+                only=args.only,
+                dry_run=args.dry_run,
                 fail_fast=args.fail_fast,
             )
             print(json.dumps({"ok": res["failed"] == 0, **res}, indent=2, ensure_ascii=False))

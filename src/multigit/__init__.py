@@ -8,12 +8,15 @@ from .layout import (
     RepoCoordinate,
     clone_coordinate,
     execute_migrate_legacy,
+    inspect_planfile_repos,
     parse_coordinate,
     plan_migrate_legacy,
     scan_workspace,
     sync_repositories,
     workspace_exec,
+    workspace_fetch,
     workspace_path,
+    workspace_pull,
     workspace_status,
 )
 from .lockerless_bridge import (
@@ -72,6 +75,7 @@ __all__ = [
     "compute_plan_to_log_metrics",
     "connect_lockerless_share",
     "execute_migrate_legacy",
+    "inspect_planfile_repos",
     "invoke_uri",
     "lease_provider_env",
     "list_repositories",
@@ -93,7 +97,9 @@ __all__ = [
     "token_store_path",
     "vault_store_path",
     "workspace_exec",
+    "workspace_fetch",
     "workspace_path",
+    "workspace_pull",
     "workspace_status",
     "__version__",
 ]
