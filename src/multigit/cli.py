@@ -11,6 +11,8 @@ import sys
 
 from .forges import list_repositories
 from .layout import (
+    clone_coordinate,
+    execute_migrate_legacy,
     parse_coordinate,
     plan_migrate_legacy,
     scan_workspace,
@@ -105,13 +107,13 @@ def main(argv: list[str] | None = None) -> int:
     # repos
     repos_p = sub.add_parser("repos", help="Multi-forge repository operations.")
     repos_sub = repos_p.add_subparsers(dest="repos_cmd", required=True)
-    list_p = repos_sub.add_parser("list", help="List repositories on github, gitlab, or gitea using a Lockerless lease.")
-    list_p.add_argument("--provider", required=True, help="Provider or profile name (e.g. github, gitlab, gitea).")
+    list_p = repos_sub.add_parser("list", help="List repositories on github, gitlab, gitea, bitbucket, or onedev using a Lockerless lease.")
+    list_p.add_argument("--provider", required=True, help="Provider or profile name (github, gitlab, gitea, bitbucket, onedev).")
     list_p.add_argument("--org", default=None, help="Optional organization or group name.")
     list_p.add_argument("--ttl", type=int, default=60)
 
     sync_p = repos_sub.add_parser("sync", help="Clone or fetch repositories into <root>/<domain>/<org>/<project>.")
-    sync_p.add_argument("--provider", required=True, help="Provider or profile name (e.g. github, gitlab, gitea).")
+    sync_p.add_argument("--provider", required=True, help="Provider or profile name (github, gitlab, gitea, bitbucket, onedev).")
     sync_p.add_argument("--org", default=None, help="Optional organization or group name.")
     sync_p.add_argument("--root", default=".", help="Workspace root directory.")
     sync_p.add_argument("--https", action="store_true", help="Prefer HTTPS clone_url instead of ssh_url.")
@@ -126,12 +128,29 @@ def main(argv: list[str] | None = None) -> int:
     res_p.add_argument("target", help="Remote URL (HTTPS/SSH) or <domain>/<org>/<project>.")
     res_p.add_argument("--root", default=".", help="Workspace root directory.")
 
+    clone_p = ws_sub.add_parser("clone", help="Clone or fetch a single URL or <domain>/<org>/<project> into canonical layout.")
+    clone_p.add_argument("target", help="Remote URL (HTTPS/SSH) or <domain>/<org>/<project>.")
+    clone_p.add_argument("--root", default=".", help="Workspace root directory.")
+    clone_p.add_argument("--https", action="store_true", help="Force HTTPS clone URL.")
+    clone_p.add_argument("--ssh", action="store_true", help="Force SSH clone URL.")
+    clone_p.add_argument("--dry-run", action="store_true", help="Show planned clone/fetch without modifying disk.")
+
     scan_p = ws_sub.add_parser("scan", help="Scan workspace root and classify [domain]/[org]/[project] vs legacy repos.")
     scan_p.add_argument("--root", default=".", help="Workspace root directory.")
 
     mig_p = ws_sub.add_parser("migrate-plan", help="Plan read-only migration from legacy <org>/<project> to [domain]/[org]/[project].")
     mig_p.add_argument("--from-root", required=True, help="Source workspace root.")
     mig_p.add_argument("--to-root", required=True, help="Target workspace root.")
+    mig_p.add_argument("--org", default=None, help="Filter legacy repositories by org.")
+    mig_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
+
+    apply_mig_p = ws_sub.add_parser("migrate", help="Safely move ready legacy <org>/<project> repos into [domain]/[org]/[project].")
+    apply_mig_p.add_argument("--from-root", required=True, help="Source workspace root.")
+    apply_mig_p.add_argument("--to-root", required=True, help="Target workspace root.")
+    apply_mig_p.add_argument("--org", default=None, help="Filter legacy repositories by org.")
+    apply_mig_p.add_argument("--only", action="append", default=None, help="Filter to specific <org>/<project> or <project> (repeatable).")
+    apply_mig_p.add_argument("--apply", action="store_true", help="Execute moves (default is dry-run plan).")
+    apply_mig_p.add_argument("--no-symlink-legacy", action="store_true", help="Do not create compatibility symlink at legacy path.")
 
     args = parser.parse_args(argv)
     overrides = load_provider_overrides(args.config)
@@ -278,7 +297,9 @@ def main(argv: list[str] | None = None) -> int:
             overrides=overrides,
         )
         token_var = next((b.env_var for b in spec.fields if b.field == "api_key"), spec.fields[-1].env_var)
-        repos = list_repositories(spec.id, env_updates[token_var], origin, org=args.org)
+        user_var = next((b.env_var for b in spec.fields if b.field == "username"), None)
+        username = env_updates.get(user_var) if user_var else None
+        repos = list_repositories(spec.id, env_updates[token_var], origin, org=args.org, username=username)
         if args.repos_cmd == "list":
             print(json.dumps({"ok": True, "provider": spec.id, "count": len(repos), "repositories": repos}, indent=2, ensure_ascii=False))
             return 0
@@ -308,14 +329,52 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+        if args.ws_cmd == "clone":
+            use_ssh = False if args.https else (True if args.ssh else None)
+            result = clone_coordinate(args.root, args.target, use_ssh=use_ssh, dry_run=args.dry_run)
+            print(json.dumps({"ok": True, **result}, indent=2, ensure_ascii=False))
+            return 0
+
         if args.ws_cmd == "scan":
             items = scan_workspace(args.root)
             print(json.dumps({"ok": True, "root": str(args.root), "count": len(items), "repositories": items}, indent=2, ensure_ascii=False))
             return 0
 
         if args.ws_cmd == "migrate-plan":
-            plan = plan_migrate_legacy(args.from_root, args.to_root)
+            plan = plan_migrate_legacy(args.from_root, args.to_root, org=args.org, only=args.only)
             print(json.dumps({"ok": True, "from_root": args.from_root, "to_root": args.to_root, "count": len(plan), "plan": plan}, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.ws_cmd == "migrate":
+            results = execute_migrate_legacy(
+                args.from_root,
+                args.to_root,
+                apply=args.apply,
+                symlink_legacy=not args.no_symlink_legacy,
+                org=args.org,
+                only=args.only,
+            )
+            summary = {
+                "migrated": sum(1 for r in results if r["status"] == "migrated"),
+                "ready": sum(1 for r in results if r["status"] == "ready"),
+                "blocked": sum(1 for r in results if str(r["status"]).startswith("blocked")),
+                "conflict": sum(1 for r in results if r["status"] == "conflict"),
+            }
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "from_root": args.from_root,
+                        "to_root": args.to_root,
+                        "dry_run": not args.apply,
+                        "count": len(results),
+                        **summary,
+                        "results": results,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             return 0
 
     return 2

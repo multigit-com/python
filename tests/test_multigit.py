@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from local.load_api_token import load_api_token
-from multigit import cli
+from multigit import cli, clone_coordinate, execute_migrate_legacy
 from multigit.forges import list_repositories
 from multigit.layout import (
     parse_coordinate,
@@ -488,6 +488,62 @@ class ForgesTests(unittest.TestCase):
         self.assertEqual(gt[0]["canonical_path"], "gitea.local/ops/infra")
         self.assertTrue(gt[0]["private"])
 
+    def test_list_repositories_bitbucket_and_onedev(self) -> None:
+        import base64
+
+        expected_basic = "Basic " + base64.b64encode(b"alice:sec_tok").decode("ascii")
+
+        def forge_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+            if "api.bitbucket.org" in url:
+                self.assertIn(headers.get("Authorization"), {expected_basic, "Bearer bb_bearer"})
+                return 200, json.dumps(
+                    {
+                        "values": [
+                            {
+                                "full_name": "acme/portal",
+                                "is_private": True,
+                                "mainbranch": {"name": "main"},
+                                "links": {
+                                    "clone": [
+                                        {"name": "https", "href": "https://x-token-auth@bitbucket.org/acme/portal.git"},
+                                        {"name": "ssh", "href": "git@bitbucket.org:acme/portal.git"},
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ).encode()
+            if "onedev.local" in url:
+                self.assertEqual(headers.get("Authorization"), expected_basic)
+                return 200, json.dumps(
+                    [
+                        {"path": "subactor/doctor-agent", "defaultBranch": "main"},
+                        {"name": "standalone-tool", "guestRoleId": 2, "defaultBranch": "master"},
+                    ]
+                ).encode()
+            return 404, b"{}"
+
+        bb_basic = list_repositories(
+            "bitbucket", "sec_tok", "https://api.bitbucket.org", org="acme", username="alice", transport=forge_transport
+        )
+        self.assertEqual(bb_basic[0]["full_name"], "acme/portal")
+        self.assertEqual(bb_basic[0]["clone_url"], "https://bitbucket.org/acme/portal.git")
+        self.assertEqual(bb_basic[0]["canonical_path"], "bitbucket.org/acme/portal")
+        self.assertTrue(bb_basic[0]["private"])
+
+        bb_bearer = list_repositories("bitbucket", "bb_bearer", "https://api.bitbucket.org", transport=forge_transport)
+        self.assertEqual(bb_bearer[0]["domain"], "bitbucket.org")
+
+        od = list_repositories(
+            "onedev", "sec_tok", "https://onedev.local", org="subactor", username="alice", transport=forge_transport
+        )
+        self.assertEqual(len(od), 2)
+        self.assertEqual(od[0]["canonical_path"], "onedev.local/subactor/doctor-agent")
+        self.assertTrue(od[0]["private"])
+        self.assertEqual(od[1]["canonical_path"], "onedev.local/subactor/standalone-tool")
+        self.assertFalse(od[1]["private"])
+        self.assertEqual(od[1]["default_branch"], "master")
+
 
 class LayoutTests(unittest.TestCase):
     def test_parse_coordinate_and_reject_traversal(self) -> None:
@@ -568,6 +624,130 @@ class LayoutTests(unittest.TestCase):
                 rc3 = cli.main(["repos", "sync", "--provider", "github", "--root", str(ws), "--dry-run"])
             self.assertEqual(rc3, 0)
             self.assertEqual(json.loads(buf3.getvalue())["count"], 2)
+
+    def test_workspace_clone_and_safe_migrate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = base / "repos"
+            ws.mkdir()
+
+            # 1. clone_coordinate: bare coordinate (SSH default + HTTPS override), explicit HTTPS/SSH, existing fetch, CLI
+            cmds: list[list[str]] = []
+            r_bare_ssh = clone_coordinate(
+                ws,
+                "github.com/multigit-com/www",
+                dry_run=False,
+                runner=lambda cmd, check=True: cmds.append(cmd),
+            )
+            self.assertEqual(r_bare_ssh["action"], "clone")
+            self.assertEqual(cmds[-1], ["git", "clone", "git@github.com:multigit-com/www.git", str(ws / "github.com/multigit-com/www")])
+
+            r_bare_https = clone_coordinate(
+                ws,
+                "github.com/multigit-com/www",
+                use_ssh=False,
+                dry_run=False,
+                runner=lambda cmd, check=True: cmds.append(cmd),
+            )
+            self.assertEqual(r_bare_https["remote_url"], "https://github.com/multigit-com/www.git")
+
+            r_explicit_https = clone_coordinate(
+                ws,
+                "https://gitlab.com/team/app.git",
+                dry_run=True,
+            )
+            self.assertEqual(r_explicit_https["remote_url"], "https://gitlab.com/team/app.git")
+            self.assertEqual(r_explicit_https["action"], "clone")
+
+            r_explicit_ssh = clone_coordinate(
+                ws,
+                "git@gitea.local:ops/infra.git",
+                dry_run=True,
+            )
+            self.assertEqual(r_explicit_ssh["remote_url"], "git@gitea.local:ops/infra.git")
+
+            existing_git = ws / "github.com/multigit-com/www/.git"
+            existing_git.mkdir(parents=True)
+            r_fetch = clone_coordinate(ws, "github.com/multigit-com/www", dry_run=True)
+            self.assertEqual(r_fetch["action"], "fetch")
+
+            buf_clone = io.StringIO()
+            with mock.patch("multigit.layout.subprocess.run", side_effect=lambda cmd, check=True: cmds.append(cmd)), redirect_stdout(buf_clone):
+                rc_clone = cli.main(["workspace", "clone", "bitbucket.org/acme/portal", "--root", str(ws), "--https", "--dry-run"])
+            self.assertEqual(rc_clone, 0)
+            clone_out = json.loads(buf_clone.getvalue())
+            self.assertEqual(clone_out["canonical_path"], "bitbucket.org/acme/portal")
+            self.assertEqual(clone_out["remote_url"], "https://bitbucket.org/acme/portal.git")
+
+            # 2. Safe legacy migration: ready vs active worktrees vs active leases vs released lease + org/only filter
+            src_root = base / "legacy"
+            dst_root = base / "canonical"
+
+            def init_legacy(org: str, name: str, remote: str) -> Path:
+                rp = src_root / org / name
+                rp.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", str(rp)], check=True)
+                subprocess.run(["git", "-C", str(rp), "config", "user.email", "test@example.com"], check=True)
+                subprocess.run(["git", "-C", str(rp), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(rp), "remote", "add", "origin", remote], check=True)
+                (rp / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(rp), "add", "README.md"], check=True)
+                subprocess.run(["git", "-C", str(rp), "commit", "-q", "-m", "init"], check=True)
+                return rp
+
+            ready_repo = init_legacy("orgA", "svc-ready", "git@github.com:orgA/svc-ready.git")
+            released_leases = ready_repo / ".subactor" / "leases"
+            released_leases.mkdir(parents=True)
+            (released_leases / "ticket-001.json").write_text(json.dumps({"status": "released"}), encoding="utf-8")
+
+            wt_repo = init_legacy("orgA", "svc-wt", "git@github.com:orgA/svc-wt.git")
+            subprocess.run(["git", "-C", str(wt_repo), "worktree", "add", "-q", str(wt_repo / ".worktrees/t1"), "-b", "feat/t1"], check=True)
+
+            lease_repo = init_legacy("orgA", "svc-leased", "git@github.com:orgA/svc-leased.git")
+            active_leases = lease_repo / ".subactor" / "leases"
+            active_leases.mkdir(parents=True)
+            (active_leases / "ticket-002.json").write_text(json.dumps({"status": "active"}), encoding="utf-8")
+
+            other_org_repo = init_legacy("orgB", "other-app", "https://gitlab.com/orgB/other-app.git")
+
+            # Filtering by --org and --only
+            filtered = plan_migrate_legacy(src_root, dst_root, org="orgA", only=["svc-ready", "orgB/other-app"])
+            self.assertEqual([r["project"] for r in filtered], ["svc-ready"])
+
+            # Dry-run apply=False does not move disk
+            dry_mig = execute_migrate_legacy(src_root, dst_root, apply=False, org="orgA")
+            by_proj = {r["project"]: r for r in dry_mig}
+            self.assertEqual(by_proj["svc-ready"]["status"], "ready")
+            self.assertEqual(by_proj["svc-wt"]["status"], "blocked_worktrees")
+            self.assertEqual(by_proj["svc-leased"]["status"], "blocked_active_lease")
+            self.assertFalse((dst_root / "github.com/orgA/svc-ready").exists())
+
+            # Real execution moves only ready repo and symlinks legacy path
+            buf_mig = io.StringIO()
+            with redirect_stdout(buf_mig):
+                rc_mig = cli.main(
+                    [
+                        "workspace",
+                        "migrate",
+                        "--from-root",
+                        str(src_root),
+                        "--to-root",
+                        str(dst_root),
+                        "--org",
+                        "orgA",
+                        "--apply",
+                    ]
+                )
+            self.assertEqual(rc_mig, 0)
+            mig_json = json.loads(buf_mig.getvalue())
+            self.assertEqual(mig_json["migrated"], 1)
+            self.assertEqual(mig_json["blocked"], 2)
+            self.assertTrue((dst_root / "github.com/orgA/svc-ready/.git").is_dir())
+            self.assertTrue(ready_repo.is_symlink())
+            self.assertEqual(ready_repo.resolve(), (dst_root / "github.com/orgA/svc-ready").resolve())
+            self.assertFalse(wt_repo.is_symlink())
+            self.assertFalse(lease_repo.is_symlink())
+            self.assertTrue(other_org_repo.is_dir())
 
 
 if __name__ == "__main__":
