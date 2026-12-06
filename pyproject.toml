@@ -17,5 +17,9 @@ lockerless = ["lockerless"]
 [project.scripts]
 multigit = "multigit.cli:main"
 
+[project.urls]
+Homepage = "https://multigit.com"
+Repository = "https://github.com/multigit-com/python"
+
 [tool.setuptools.packages.find]
 where = ["src"]

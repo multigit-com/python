@@ -21,6 +21,7 @@ jobs:
         run: PYTHONPATH="src:." python3 tests/test_multigit.py -v
       - name: Install editable package and verify CLI
         run: |
+          python -m pip install --upgrade pip setuptools
           pip install -e . --no-build-isolation
           multigit --help
           multigit workspace --help
