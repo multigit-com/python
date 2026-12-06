@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from local.load_api_token import load_api_token
-from multigit import cli, clone_coordinate, execute_migrate_legacy
+from multigit import cli, clone_coordinate, execute_migrate_legacy, workspace_exec, workspace_status
 from multigit.forges import list_repositories
 from multigit.layout import (
     parse_coordinate,
@@ -748,6 +748,74 @@ class LayoutTests(unittest.TestCase):
             self.assertFalse(wt_repo.is_symlink())
             self.assertFalse(lease_repo.is_symlink())
             self.assertTrue(other_org_repo.is_dir())
+
+    def test_workspace_status_exec_and_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            repo_clean = ws / "github.com" / "org1" / "clean-app"
+            repo_dirty = ws / "gitlab.com" / "org2" / "dirty-app"
+            for rp, remote in [
+                (repo_clean, "git@github.com:org1/clean-app.git"),
+                (repo_dirty, "git@gitlab.com:org2/dirty-app.git"),
+            ]:
+                rp.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", str(rp)], check=True)
+                subprocess.run(["git", "-C", str(rp), "config", "user.email", "test@example.com"], check=True)
+                subprocess.run(["git", "-C", str(rp), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(rp), "remote", "add", "origin", remote], check=True)
+                (rp / "README.md").write_text("# app\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(rp), "add", "README.md"], check=True)
+                subprocess.run(["git", "-C", str(rp), "commit", "-q", "-m", "init"], check=True)
+
+            # Make repo_dirty dirty
+            (repo_dirty / "NOTES.md").write_text("wip\n", encoding="utf-8")
+
+            st_all = workspace_status(ws)
+            self.assertEqual(st_all["count"], 2)
+            self.assertEqual(st_all["dirty"], 1)
+            self.assertEqual(st_all["canonical"], 2)
+
+            st_dirty = workspace_status(ws, dirty_only=True)
+            self.assertEqual(st_dirty["count"], 1)
+            self.assertEqual(st_dirty["repositories"][0]["project"], "dirty-app")
+            self.assertEqual(st_dirty["repositories"][0]["changed_files"], 1)
+
+            st_dom = workspace_status(ws, domain="github.com", org="org1")
+            self.assertEqual([r["project"] for r in st_dom["repositories"]], ["clean-app"])
+
+            with self.assertRaises(ValueError):
+                workspace_exec(ws, [])
+
+            ex_ok = workspace_exec(ws, [sys.executable, "-c", "import os; print(os.path.basename(os.getcwd()))"])
+            self.assertEqual(ex_ok["count"], 2)
+            self.assertEqual(ex_ok["succeeded"], 2)
+            self.assertEqual(ex_ok["failed"], 0)
+
+            ex_ff = workspace_exec(
+                ws,
+                [sys.executable, "-c", "import sys; sys.exit(3)"],
+                fail_fast=True,
+            )
+            self.assertEqual(ex_ff["count"], 1)
+            self.assertEqual(ex_ff["failed"], 1)
+
+            buf_st = io.StringIO()
+            with redirect_stdout(buf_st):
+                rc_st = cli.main(["workspace", "status", "--root", str(ws), "--only", "dirty-app", "--dirty-only"])
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(json.loads(buf_st.getvalue())["count"], 1)
+
+            buf_ex = io.StringIO()
+            with redirect_stdout(buf_ex):
+                rc_ex = cli.main(["workspace", "exec", "--root", str(ws), "--domain", "github.com", "--", sys.executable, "-c", "print('ok')"])
+            self.assertEqual(rc_ex, 0)
+            self.assertEqual(json.loads(buf_ex.getvalue())["succeeded"], 1)
+
+            buf_ver = io.StringIO()
+            with redirect_stdout(buf_ver), self.assertRaises(SystemExit) as sys_exit:
+                cli.main(["--version"])
+            self.assertEqual(sys_exit.exception.code, 0)
+            self.assertIn("multigit", buf_ver.getvalue())
 
 
 if __name__ == "__main__":

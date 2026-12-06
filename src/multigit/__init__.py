@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """MultiGit CLI & Python SDK with PersonAuth RFC 8628 and Lockerless credential leases."""
 
+__version__ = "0.2.0"
+
 from .forges import ForgeError, list_repositories
 from .layout import (
     RepoCoordinate,
@@ -10,7 +12,9 @@ from .layout import (
     plan_migrate_legacy,
     scan_workspace,
     sync_repositories,
+    workspace_exec,
     workspace_path,
+    workspace_status,
 )
 from .lockerless_bridge import (
     LockerlessClient,
@@ -88,5 +92,8 @@ __all__ = [
     "sync_repositories",
     "token_store_path",
     "vault_store_path",
+    "workspace_exec",
     "workspace_path",
+    "workspace_status",
+    "__version__",
 ]

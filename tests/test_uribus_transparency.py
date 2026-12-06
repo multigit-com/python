@@ -103,6 +103,15 @@ class MultiGitUriBusTests(unittest.TestCase):
             self.assertEqual(len(scanned["result"]["repositories"]), 1)
             self.assertEqual(scanned["result"]["repositories"][0]["layout"], "domain-org-project")
 
+            ws_status = invoke_uri("proc://multigit/workspace/status", {"org": "multigit-com"}, workspace_root=ws, ledger_path=ledger)
+            self.assertTrue(ws_status["plan_to_log_paired"])
+            self.assertEqual(ws_status["result"]["count"], 1)
+            self.assertEqual(ws_status["result"]["canonical"], 1)
+
+            repos_status = invoke_uri("proc://multigit/repos/status", {}, workspace_root=ws, ledger_path=ledger)
+            self.assertTrue(repos_status["plan_to_log_paired"])
+            self.assertEqual(repos_status["result"]["count"], 1)
+
             # Include one failing invocation to confirm error logs still pair plan->log 1:1
             with self.assertRaises(ValueError):
                 invoke_uri("proc://multigit/workspace/resolve", {"target": "../bad"}, workspace_root=ws, ledger_path=ledger)

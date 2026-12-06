@@ -46,15 +46,22 @@ multigit repos sync --provider gitlab --root ~/repos --dry-run
 multigit workspace resolve https://gitlab.com/team/core.git --root ~/repos
 multigit workspace clone git@gitlab.com:team/core.git --root ~/repos
 multigit workspace scan --root ~/repos
+multigit workspace status --root ~/repos --dirty-only
+multigit workspace exec --root ~/repos --org multigit-com -- git status --short
 multigit workspace migrate-plan --from-root ~/github --to-root ~/repos --org multigit-com
 # Fail-closed migracja ze starszego układu <org>/<project> (blokuje aktywne worktree i .subactor/leases/*.json)
 multigit workspace migrate --from-root ~/github --to-root ~/repos --org multigit-com --apply
+
+# Inspekcja wersji i trasy Wellman URI Bus (plan->log)
+multigit --version
+multigit uri catalog
 ```
 
 ## Testy
 
-Uruchamiaj bezpośrednio plik testowy z `PYTHONPATH="src:."` (wywołanie `python3 -m unittest` umieszcza bieżący katalog przed `PYTHONPATH` i powoduje kolizję z historycznym skryptem `multigit.py` w katalogu głównym):
+Uruchamiaj bezpośrednio pliki testowe z `PYTHONPATH="src:."` (wywołanie `python3 -m unittest` umieszcza bieżący katalog przed `PYTHONPATH` i powoduje kolizję z historycznym skryptem `multigit.py` w katalogu głównym):
 
 ```bash
 PYTHONPATH="src:." python3 tests/test_multigit.py -v
+PYTHONPATH="src:." python3 tests/test_uribus_transparency.py -v
 ```
