@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +17,7 @@ _SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 _SCP_RE = re.compile(r"^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(.+)$")
 _SKIP_SCAN_DIRS = {".git", "node_modules", ".venv", "venv", ".worktrees", "__pycache__"}
+_ACTIVE_LEASE_STATES = {"active", "claimed", "in_progress", "leased"}
 
 
 @dataclass(frozen=True)
@@ -172,19 +175,71 @@ def scan_workspace(root: str | Path) -> list[dict[str, Any]]:
     return sorted(discovered, key=lambda item: item["relative_path"])
 
 
-def plan_migrate_legacy(source_root: str | Path, target_root: str | Path) -> list[dict[str, Any]]:
+def _count_worktrees(repo: Path) -> int:
+    """Count git worktrees attached to repo; returns 1 on empty/unavailable output."""
+    out = _git_query(repo, "worktree", "list", "--porcelain")
+    if not out:
+        return 1
+    count = sum(1 for line in out.splitlines() if line.startswith("worktree "))
+    return count or 1
+
+
+def _active_leases(repo: Path) -> list[str]:
+    """Return sorted active lease filenames under <repo>/.subactor/leases/*.json."""
+    leases_dir = repo / ".subactor" / "leases"
+    if not leases_dir.is_dir():
+        return []
+    active: list[str] = []
+    for lf in sorted(leases_dir.glob("*.json")):
+        try:
+            data = json.loads(lf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            state = str(data.get("status") or data.get("state") or "").strip().lower()
+            if state in _ACTIVE_LEASE_STATES:
+                active.append(lf.name)
+    return active
+
+
+def plan_migrate_legacy(
+    source_root: str | Path,
+    target_root: str | Path,
+    *,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     """Read-only migration plan from <source_root>/<org>/<project> to <target_root>/<domain>/<org>/<project>."""
     items = scan_workspace(source_root)
+    only_set = {s.strip() for s in only if s and s.strip()} if only else set()
     plan: list[dict[str, Any]] = []
     for item in items:
         if item["layout"] != "legacy-org-project":
             continue
+        if org is not None and item["org"] != org:
+            continue
+        if only_set:
+            candidates = {item["relative_path"], f"{item['org']}/{item['project']}", item["project"]}
+            if not (candidates & only_set):
+                continue
+
         origin = item.get("origin", "")
+        repo_path = Path(item["path"])
+        wt_count = _count_worktrees(repo_path)
+        leases = _active_leases(repo_path)
+        base_entry: dict[str, Any] = {
+            "source_path": item["path"],
+            "origin": origin,
+            "org": item["org"],
+            "project": item["project"],
+            "worktrees": wt_count,
+            "active_leases": leases,
+        }
+
         if not origin:
             plan.append(
                 {
-                    "source_path": item["path"],
-                    "origin": "",
+                    **base_entry,
                     "target_path": "",
                     "canonical_path": "",
                     "status": "missing_origin",
@@ -197,8 +252,7 @@ def plan_migrate_legacy(source_root: str | Path, target_root: str | Path) -> lis
         except ValueError:
             plan.append(
                 {
-                    "source_path": item["path"],
-                    "origin": origin,
+                    **base_entry,
                     "target_path": "",
                     "canonical_path": "",
                     "status": "unparseable_origin",
@@ -206,19 +260,96 @@ def plan_migrate_legacy(source_root: str | Path, target_root: str | Path) -> lis
                 }
             )
             continue
+
         dest = workspace_path(target_root, coord)
-        conflict = dest.exists()
+        conflict = dest.exists() or dest.is_symlink()
+        if wt_count > 1:
+            status = "blocked_worktrees"
+        elif leases:
+            status = "blocked_active_lease"
+        elif conflict:
+            status = "conflict"
+        else:
+            status = "ready"
+
         plan.append(
             {
-                "source_path": item["path"],
-                "origin": origin,
+                **base_entry,
                 "target_path": str(dest),
                 "canonical_path": coord.canonical_path,
-                "status": "conflict" if conflict else "ready",
+                "status": status,
                 "conflict": conflict,
             }
         )
     return plan
+
+
+def execute_migrate_legacy(
+    source_root: str | Path,
+    target_root: str | Path,
+    *,
+    apply: bool = False,
+    symlink_legacy: bool = True,
+    org: str | None = None,
+    only: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Safely move ready legacy <org>/<project> checkouts into <domain>/<org>/<project> layout."""
+    planned = plan_migrate_legacy(source_root, target_root, org=org, only=only)
+    results: list[dict[str, Any]] = []
+    for entry in planned:
+        item = {
+            **entry,
+            "dry_run": not apply,
+            "executed": False,
+            "symlink_created": False,
+        }
+        if apply and entry["status"] == "ready":
+            src = Path(entry["source_path"])
+            dest = Path(entry["target_path"])
+            if dest.exists() or dest.is_symlink():
+                item["status"] = "conflict"
+                item["conflict"] = True
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dest))
+                if symlink_legacy:
+                    src.symlink_to(dest)
+                    item["symlink_created"] = True
+                item["executed"] = True
+                item["status"] = "migrated"
+        results.append(item)
+    return results
+
+
+def clone_coordinate(
+    root: str | Path,
+    target: str,
+    *,
+    use_ssh: bool | None = None,
+    dry_run: bool = False,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Clone or fetch a single repository target into <root>/<domain>/<org>/<project>."""
+    raw = (target or "").strip()
+    coord = parse_coordinate(raw)
+    ssh_url = f"git@{coord.domain}:{coord.org}/{coord.project}.git"
+    clone_url = f"https://{coord.domain}/{coord.org}/{coord.project}.git"
+
+    if raw.startswith(("http://", "https://")):
+        clone_url = raw
+        effective_ssh = bool(use_ssh) if use_ssh is not None else False
+    elif raw.startswith("ssh://") or (_SCP_RE.fullmatch(raw) and "/" not in raw.split(":", 1)[0]):
+        ssh_url = raw
+        effective_ssh = True if use_ssh is None else use_ssh
+    else:
+        effective_ssh = True if use_ssh is None else use_ssh
+
+    repo_spec = {
+        "canonical_path": coord.canonical_path,
+        "ssh_url": ssh_url,
+        "clone_url": clone_url,
+    }
+    return sync_repositories(root, [repo_spec], use_ssh=effective_ssh, dry_run=dry_run, runner=runner)[0]
 
 
 def sync_repositories(

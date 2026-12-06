@@ -4,6 +4,8 @@
 from .forges import ForgeError, list_repositories
 from .layout import (
     RepoCoordinate,
+    clone_coordinate,
+    execute_migrate_legacy,
     parse_coordinate,
     plan_migrate_legacy,
     scan_workspace,
@@ -52,7 +54,9 @@ __all__ = [
     "check_providers",
     "clear_token",
     "clear_vault_token",
+    "clone_coordinate",
     "connect_lockerless_share",
+    "execute_migrate_legacy",
     "lease_provider_env",
     "list_repositories",
     "load_provider_overrides",
