@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CLI entrypoint for multigit (PersonAuth RFC 8628 + Lockerless + Planfile + Multi-Forge)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+
+from .forges import list_repositories
+from .lockerless_bridge import (
+    build_lockerless_client,
+    check_providers,
+    lease_provider_env,
+    planfile_leased_environment,
+)
+from .personauth import (
+    DEFAULT_CLIENT_ID,
+    DEFAULT_ISSUER,
+    PersonAuthDeviceClient,
+    PersonAuthError,
+    clear_token,
+    load_token,
+    save_token,
+)
+from .providers import PROVIDERS, load_provider_overrides, resolve_provider_specs
+
+
+def _parse_providers(raw: str) -> list[str]:
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _strip_leading_dash_dash(args: list[str]) -> list[str]:
+    return args[1:] if args and args[0] == "--" else list(args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="multigit",
+        description="Multi-forge Git & Planfile CLI with PersonAuth login and Lockerless credential leases.",
+    )
+    parser.add_argument("--config", help="Optional path to multigit-lockerless.json overrides.")
+    parser.add_argument("--lockerless-url", help="Override Lockerless base URL (default: https://lockerless.com).")
+
+    sub = parser.add_subparsers(dest="group", required=True)
+
+    # auth
+    auth_p = sub.add_parser("auth", help="Authenticate CLI via personauth.com (RFC 8628).")
+    auth_sub = auth_p.add_subparsers(dest="auth_cmd", required=True)
+
+    login_p = auth_sub.add_parser("login", help="Start RFC 8628 device authorization login.")
+    login_p.add_argument("--issuer", default=DEFAULT_ISSUER)
+    login_p.add_argument("--client-id", default=DEFAULT_CLIENT_ID)
+    login_p.add_argument("--scope", default="openid email")
+
+    auth_sub.add_parser("status", help="Show current CLI authentication state.")
+    auth_sub.add_parser("logout", help="Revoke and remove saved CLI token.")
+
+    # vault
+    vault_p = sub.add_parser("vault", help="Inspect Lockerless entries for Git and ticket providers.")
+    vault_sub = vault_p.add_subparsers(dest="vault_cmd", required=True)
+    vault_sub.add_parser("providers", help="List supported providers and Planfile env var mappings.")
+
+    doctor_p = vault_sub.add_parser("doctor", help="Check Lockerless entries without revealing secrets.")
+    doctor_p.add_argument("--providers", default=",".join(PROVIDERS.keys()))
+
+    # planfile
+    pf_p = sub.add_parser("planfile", help="Run `planfile` with short-lived Lockerless credential leases.")
+    pf_p.add_argument("--providers", required=True, help="Comma-separated providers (e.g. github,gitlab,onedev,gitea,jira).")
+    pf_p.add_argument("--purpose", default="multigit planfile sync")
+    pf_p.add_argument("--ttl", type=int, default=120)
+    pf_p.add_argument("--ticket", default=None)
+    pf_p.add_argument("--trace-id", default=None)
+    pf_p.add_argument("args", nargs=argparse.REMAINDER, help="Arguments passed to `planfile` (prefix with --).")
+
+    # exec
+    exec_p = sub.add_parser("exec", help="Run an arbitrary command with leased Lockerless credentials.")
+    exec_p.add_argument("--providers", required=True)
+    exec_p.add_argument("--purpose", default="multigit exec")
+    exec_p.add_argument("--ttl", type=int, default=120)
+    exec_p.add_argument("--ticket", default=None)
+    exec_p.add_argument("--trace-id", default=None)
+    exec_p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (prefix with --).")
+
+    # repos
+    repos_p = sub.add_parser("repos", help="Multi-forge repository operations.")
+    repos_sub = repos_p.add_subparsers(dest="repos_cmd", required=True)
+    list_p = repos_sub.add_parser("list", help="List repositories on github, gitlab, or gitea using a Lockerless lease.")
+    list_p.add_argument("--provider", required=True, help="Provider or profile name (e.g. github, gitlab, gitea).")
+    list_p.add_argument("--org", default=None, help="Optional organization or group name.")
+    list_p.add_argument("--ttl", type=int, default=60)
+
+    args = parser.parse_args(argv)
+    overrides = load_provider_overrides(args.config)
+
+    if args.group == "auth":
+        if args.auth_cmd == "login":
+            client = PersonAuthDeviceClient(issuer=args.issuer, client_id=args.client_id)
+            start = client.start_device(scope=args.scope)
+            verify_url = start.get("verification_uri_complete") or start.get("verification_uri") or ""
+            print(f"Open: {verify_url}")
+            print(f"Code: {start.get('user_code', '')}")
+            tok = client.poll_token(
+                str(start["device_code"]),
+                interval=int(start.get("interval", 5)),
+                expires_in=int(start.get("expires_in", 600)),
+            )
+            info = client.userinfo(str(tok["access_token"]))
+            saved_path = save_token(
+                {
+                    "issuer": client.issuer,
+                    "client_id": client.client_id,
+                    "access_token": tok["access_token"],
+                    "email": info.get("email"),
+                    "sub": info.get("sub"),
+                }
+            )
+            print(json.dumps({"ok": True, "email": info.get("email"), "saved": str(saved_path)}, ensure_ascii=False))
+            return 0
+
+        if args.auth_cmd == "status":
+            stored = load_token()
+            if not stored:
+                print(json.dumps({"ok": True, "authenticated": False}, ensure_ascii=False))
+                return 0
+            try:
+                client = PersonAuthDeviceClient(issuer=stored.get("issuer"), client_id=stored.get("client_id"))
+                info = client.userinfo(str(stored["access_token"]))
+                print(
+                    json.dumps(
+                        {"ok": True, "authenticated": True, "email": info.get("email"), "sub": info.get("sub")},
+                        ensure_ascii=False,
+                    )
+                )
+            except PersonAuthError as exc:
+                print(json.dumps({"ok": False, "authenticated": False, "error": exc.error or str(exc)}, ensure_ascii=False))
+                return 1
+            return 0
+
+        if args.auth_cmd == "logout":
+            stored = load_token()
+            if stored and stored.get("access_token"):
+                try:
+                    client = PersonAuthDeviceClient(issuer=stored.get("issuer"), client_id=stored.get("client_id"))
+                    client.revoke(str(stored["access_token"]))
+                except PersonAuthError:
+                    pass
+            removed = clear_token()
+            print(json.dumps({"ok": True, "logged_out": True, "removed": removed}, ensure_ascii=False))
+            return 0
+
+    if args.group == "vault":
+        if args.vault_cmd == "providers":
+            payload = [
+                {
+                    "id": spec.id,
+                    "name": spec.name,
+                    "default_entry": spec.default_entry,
+                    "default_origin": spec.default_origin,
+                    "env_vars": [b.env_var for b in spec.fields] + ([spec.password_file_env] if spec.password_file_env else []),
+                }
+                for spec in PROVIDERS.values()
+            ]
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.vault_cmd == "doctor":
+            client = build_lockerless_client(base_url=args.lockerless_url)
+            report = check_providers(client, _parse_providers(args.providers), overrides=overrides)
+            print(json.dumps({"ok": True, "providers": report}, indent=2, ensure_ascii=False))
+            return 0
+
+    if args.group in ("planfile", "exec"):
+        raw_cmd = _strip_leading_dash_dash(args.args if args.group == "planfile" else args.cmd)
+        if not raw_cmd:
+            print("Missing command/arguments after --", file=sys.stderr)
+            return 2
+        cmd = ["planfile", *raw_cmd] if args.group == "planfile" else raw_cmd
+        client = build_lockerless_client(base_url=args.lockerless_url)
+        with planfile_leased_environment(
+            client,
+            _parse_providers(args.providers),
+            purpose=args.purpose,
+            ttl=args.ttl,
+            ticket_id=args.ticket,
+            trace_id=args.trace_id,
+            overrides=overrides,
+        ) as (env, _receipts):
+            return subprocess.run(cmd, env=env).returncode
+
+    if args.group == "repos" and args.repos_cmd == "list":
+        specs = resolve_provider_specs([args.provider], overrides=overrides)
+        spec, _, origin = specs[0]
+        client = build_lockerless_client(base_url=args.lockerless_url)
+        env_updates, _ = lease_provider_env(
+            client,
+            [args.provider],
+            purpose="multigit repos list",
+            ttl=args.ttl,
+            overrides=overrides,
+        )
+        token_var = next((b.env_var for b in spec.fields if b.field == "api_key"), spec.fields[-1].env_var)
+        repos = list_repositories(spec.id, env_updates[token_var], origin, org=args.org)
+        print(json.dumps({"ok": True, "provider": spec.id, "count": len(repos), "repositories": repos}, indent=2, ensure_ascii=False))
+        return 0
+
+    return 2

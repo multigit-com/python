@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from local.load_api_token import load_api_token
+from multigit import cli
+from multigit.forges import list_repositories
+from multigit.lockerless_bridge import (
+    LockerlessClient,
+    check_providers,
+    lease_provider_env,
+    planfile_leased_environment,
+    resolve_lockerless_token,
+)
+from multigit.personauth import (
+    PersonAuthDeviceClient,
+    PersonAuthError,
+    clear_token,
+    load_token,
+    save_token,
+    token_store_path,
+)
+
+
+class FakePersonAuthTransport:
+    def __init__(self) -> None:
+        self.poll_step = 0
+        self.revoked: list[str] = []
+
+    def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        raw_body = body.decode("utf-8") if body else ""
+        if method == "POST" and url.endswith("/oauth/device"):
+            return 200, json.dumps(
+                {
+                    "device_code": "pa_dev_mock_1",
+                    "user_code": "ABCD-EFGH",
+                    "verification_uri": "https://personauth.com/device",
+                    "verification_uri_complete": "https://personauth.com/device?user_code=ABCD-EFGH",
+                    "expires_in": 600,
+                    "interval": 5,
+                }
+            ).encode()
+
+        if method == "POST" and url.endswith("/oauth/token"):
+            self.poll_step += 1
+            if self.poll_step == 1:
+                return 400, json.dumps({"error": "authorization_pending"}).encode()
+            if self.poll_step == 2:
+                return 400, json.dumps({"error": "slow_down"}).encode()
+            return 200, json.dumps(
+                {"access_token": "pa_tok_cli_999", "token_type": "Bearer", "expires_in": 2592000}
+            ).encode()
+
+        if method == "GET" and url.endswith("/oauth/userinfo"):
+            if headers.get("Authorization") != "Bearer pa_tok_cli_999":
+                return 401, json.dumps({"error": "invalid_token"}).encode()
+            return 200, json.dumps(
+                {"sub": "pa_user_7", "email": "dev@prototypowanie.pl", "client_id": "lockerless-cli"}
+            ).encode()
+
+        if method == "POST" and url.endswith("/oauth/revoke"):
+            self.revoked.append(raw_body)
+            return 200, b"{}"
+
+        return 404, json.dumps({"error": "not_found"}).encode()
+
+
+class FakeLockerlessTransport:
+    def __init__(self) -> None:
+        self.secrets = {
+            "github": {
+                "name": "github",
+                "origins": ["https://api.github.com"],
+                "fields": {"api_key": "ghp_mock_secret_1"},
+            },
+            "gitlab": {
+                "name": "gitlab",
+                "origins": ["https://gitlab.com"],
+                "fields": {"api_key": "glpat_mock_secret_2"},
+            },
+            "gitlab-work": {
+                "name": "gitlab-work",
+                "origins": ["https://gitlab.company.example"],
+                "fields": {"api_key": "glpat_work_secret_2b"},
+            },
+            "onedev": {
+                "name": "onedev",
+                "origins": ["https://onedev.local"],
+                "fields": {"username": "onedev-bot", "password": "onedev_mock_password_3"},
+            },
+            "gitea": {
+                "name": "gitea",
+                "origins": ["https://gitea.local"],
+                "fields": {"api_key": "gitea_mock_secret_4"},
+            },
+            "bitbucket": {
+                "name": "bitbucket",
+                "origins": ["https://api.bitbucket.org"],
+                "fields": {"username": "bb-bot", "api_key": "bb_mock_secret_5"},
+            },
+            "jira": {
+                "name": "jira",
+                "origins": ["https://your-domain.atlassian.net"],
+                "fields": {"username": "dev@prototypowanie.pl", "api_key": "jira_mock_secret_6"},
+            },
+            "linear": {
+                "name": "linear",
+                "origins": ["https://api.linear.app"],
+                "fields": {"api_key": "lin_api_mock_secret_7"},
+            },
+        }
+
+    def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        if headers.get("Authorization") not in {"Bearer lk_svc_test", "Bearer pa_tok_cli_999"}:
+            return 401, json.dumps({"ok": False, "error": "unauthorized"}).encode()
+
+        if method == "GET" and url.endswith("/api/v1/secrets"):
+            listing = [
+                {"name": e["name"], "origins": e["origins"], "fields": list(e["fields"].keys())}
+                for e in self.secrets.values()
+            ]
+            return 200, json.dumps({"ok": True, "secrets": listing}).encode()
+
+        if method == "POST" and "/api/v1/secrets/" in url and url.endswith("/lease"):
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            entry_name = url.split("/api/v1/secrets/")[1].split("/lease")[0]
+            entry = self.secrets.get(entry_name)
+            if not entry:
+                return 404, json.dumps({"ok": False, "error": "not_found"}).encode()
+            if payload.get("origin") not in entry["origins"]:
+                return 403, json.dumps({"ok": False, "error": "vault_origin_mismatch"}).encode()
+            field = str(payload.get("field", ""))
+            if field not in entry["fields"]:
+                return 403, json.dumps({"ok": False, "error": "vault_field_empty"}).encode()
+            return 200, json.dumps(
+                {
+                    "ok": True,
+                    "lease_id": f"lease_{entry_name}_{field}",
+                    "secret": entry["fields"][field],
+                    "expires_in_seconds": int(payload.get("ttl", 60)),
+                    "vault_entry_id": entry_name,
+                    "field": field,
+                }
+            ).encode()
+
+        return 404, json.dumps({"ok": False, "error": "not_found"}).encode()
+
+
+class PersonAuthTests(unittest.TestCase):
+    def test_device_flow_poll_userinfo_store_and_revoke(self) -> None:
+        transport = FakePersonAuthTransport()
+        client = PersonAuthDeviceClient(transport=transport)
+        start = client.start_device()
+        self.assertEqual(start["user_code"], "ABCD-EFGH")
+
+        sleeps: list[float] = []
+        tok = client.poll_token(start["device_code"], interval=5, expires_in=600, sleep_fn=sleeps.append)
+        self.assertEqual(tok["access_token"], "pa_tok_cli_999")
+        self.assertEqual(sleeps, [5, 5, 10])
+
+        info = client.userinfo(tok["access_token"])
+        self.assertEqual(info["email"], "dev@prototypowanie.pl")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                saved = save_token({"access_token": tok["access_token"], "email": info["email"]})
+                self.assertEqual(saved, token_store_path())
+                self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+                loaded = load_token()
+                assert loaded is not None
+                self.assertEqual(loaded["access_token"], "pa_tok_cli_999")
+                self.assertTrue(clear_token())
+                self.assertIsNone(load_token())
+
+        client.revoke(tok["access_token"])
+        self.assertEqual(len(transport.revoked), 1)
+
+    def test_poll_denied_raises(self) -> None:
+        def deny_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+            return 400, json.dumps({"error": "access_denied", "error_description": "Denied"}).encode()
+
+        client = PersonAuthDeviceClient(transport=deny_transport)
+        with self.assertRaises(PersonAuthError) as ctx:
+            client.poll_token("dev1", interval=1, expires_in=10, sleep_fn=lambda _: None)
+        self.assertEqual(ctx.exception.error, "access_denied")
+
+
+class LockerlessAndPlanfileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.transport = FakeLockerlessTransport()
+        self.client = LockerlessClient(base_url="https://lockerless.com", token="lk_svc_test", transport=self.transport)
+
+    def test_resolve_lockerless_token_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = Path(tmp) / "auth.json"
+            save_token({"access_token": "pa_tok_cli_999"}, path=auth_file)
+            with mock.patch.dict(os.environ, {"LOCKERLESS_TOKEN": "lk_svc_env"}, clear=False):
+                self.assertEqual(resolve_lockerless_token("explicit_1", auth_path=auth_file), "explicit_1")
+                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file), "lk_svc_env")
+            with mock.patch.dict(os.environ, {"LOCKERLESS_TOKEN": ""}, clear=False):
+                self.assertEqual(resolve_lockerless_token(None, auth_path=auth_file), "pa_tok_cli_999")
+
+    def test_check_and_lease_all_seven_plus_multi_account(self) -> None:
+        report = check_providers(self.client, ["github", "gitlab", "onedev", "gitea", "bitbucket", "jira", "linear"])
+        self.assertEqual(len(report), 7)
+        self.assertTrue(all(r["ready"] for r in report))
+
+        overrides = {
+            "gitlab-work": {
+                "provider": "gitlab",
+                "entry": "gitlab-work",
+                "origin": "https://gitlab.company.example",
+            }
+        }
+        env, receipts = lease_provider_env(
+            self.client,
+            ["github", "gitlab-work", "onedev", "gitea", "bitbucket", "jira", "linear"],
+            purpose="multigit planfile test",
+            ttl=90,
+            ticket_id="PLF-321",
+            overrides=overrides,
+        )
+        self.assertEqual(env["GITHUB_TOKEN"], "ghp_mock_secret_1")
+        self.assertEqual(env["GITLAB_TOKEN"], "glpat_work_secret_2b")
+        self.assertEqual(env["GITLAB_URL"], "https://gitlab.company.example")
+        self.assertEqual(env["ONEDEV_USER"], "onedev-bot")
+        self.assertEqual(env["ONEDEV_PASSWORD"], "onedev_mock_password_3")
+        self.assertEqual(env["GITEA_TOKEN"], "gitea_mock_secret_4")
+        self.assertEqual(env["BITBUCKET_TOKEN"], "bb_mock_secret_5")
+        self.assertEqual(env["JIRA_TOKEN"], "jira_mock_secret_6")
+        self.assertEqual(env["LINEAR_API_KEY"], "lin_api_mock_secret_7")
+        self.assertNotIn("ghp_mock_secret_1", json.dumps(receipts))
+        self.assertNotIn("onedev_mock_password_3", json.dumps(receipts))
+
+    def test_planfile_and_exec_cli_inject_and_cleanup_temp_password_file(self) -> None:
+        pw_file: Path | None = None
+        with planfile_leased_environment(self.client, ["onedev", "github"], ttl=60) as (env, _):
+            pw_file = Path(env["ONEDEV_PASSWORD_FILE"])
+            self.assertEqual(stat.S_IMODE(pw_file.stat().st_mode), 0o600)
+            self.assertEqual(pw_file.read_text(encoding="utf-8"), "onedev_mock_password_3")
+        assert pw_file is not None
+        self.assertFalse(pw_file.exists())
+
+        probe = (
+            "import os; "
+            "assert os.environ['GITHUB_TOKEN'] == 'ghp_mock_secret_1'; "
+            "assert os.environ['GITLAB_TOKEN'] == 'glpat_mock_secret_2'; "
+            "assert os.environ['JIRA_TOKEN'] == 'jira_mock_secret_6'"
+        )
+        with mock.patch("multigit.cli.build_lockerless_client", return_value=self.client):
+            rc = cli.main(["exec", "--providers", "github,gitlab,jira", "--", sys.executable, "-c", probe])
+            self.assertEqual(rc, 0)
+
+        with mock.patch("multigit.cli.build_lockerless_client", return_value=self.client), mock.patch(
+            "multigit.cli.subprocess.run", return_value=mock.Mock(returncode=0)
+        ) as sub_mock:
+            rc = cli.main(["planfile", "--providers", "onedev,github", "--ticket", "PLF-12", "--", "sync", "onedev"])
+            self.assertEqual(rc, 0)
+            called_cmd = sub_mock.call_args[0][0]
+            called_env = sub_mock.call_args[1]["env"]
+            self.assertEqual(called_cmd, ["planfile", "sync", "onedev"])
+            self.assertEqual(called_env["GITHUB_TOKEN"], "ghp_mock_secret_1")
+            self.assertEqual(called_env["ONEDEV_USER"], "onedev-bot")
+
+    def test_load_api_token_backward_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / ".token"
+            tok_file.write_text("file_token_abc\n", encoding="utf-8")
+
+            # 1. GITHUB_TOKEN env takes precedence
+            with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "env_gh_tok"}):
+                self.assertEqual(load_api_token(str(tok_file)), "env_gh_tok")
+
+            # 2. Lockerless lease when LOCKERLESS_TOKEN is available
+            with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "", "LOCKERLESS_TOKEN": "lk_svc_test"}), mock.patch(
+                "multigit.lockerless_bridge.build_lockerless_client", return_value=self.client
+            ):
+                self.assertEqual(load_api_token(str(tok_file), provider="github"), "ghp_mock_secret_1")
+                self.assertEqual(load_api_token(str(tok_file), provider="gitlab"), "glpat_mock_secret_2")
+
+            # 3. Fallback to legacy .token file
+            with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "", "LOCKERLESS_TOKEN": ""}, clear=False), mock.patch(
+                "multigit.lockerless_bridge.resolve_lockerless_token", return_value=None
+            ):
+                self.assertEqual(load_api_token(str(tok_file)), "file_token_abc")
+
+
+class ForgesTests(unittest.TestCase):
+    def test_list_repositories_github_gitlab_gitea(self) -> None:
+        def forge_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+            if "api.github.com" in url:
+                self.assertEqual(headers.get("Authorization"), "Bearer gh_tok")
+                return 200, json.dumps(
+                    [{"full_name": "multigit-com/www", "clone_url": "https://github.com/multigit-com/www.git", "ssh_url": "git@github.com:multigit-com/www.git", "private": False, "default_branch": "main"}]
+                ).encode()
+            if "gitlab.com" in url:
+                self.assertEqual(headers.get("PRIVATE-TOKEN"), "gl_tok")
+                return 200, json.dumps(
+                    [{"path_with_namespace": "team/core", "http_url_to_repo": "https://gitlab.com/team/core.git", "ssh_url_to_repo": "git@gitlab.com:team/core.git", "visibility": "private", "default_branch": "main"}]
+                ).encode()
+            if "gitea.local" in url:
+                self.assertEqual(headers.get("Authorization"), "token gt_tok")
+                return 200, json.dumps(
+                    [{"full_name": "ops/infra", "clone_url": "https://gitea.local/ops/infra.git", "ssh_url": "git@gitea.local:ops/infra.git", "private": True, "default_branch": "main"}]
+                ).encode()
+            return 404, b"[]"
+
+        gh = list_repositories("github", "gh_tok", "https://api.github.com", org="multigit-com", transport=forge_transport)
+        self.assertEqual(gh[0]["full_name"], "multigit-com/www")
+        self.assertFalse(gh[0]["private"])
+
+        gl = list_repositories("gitlab", "gl_tok", "https://gitlab.com", org="team", transport=forge_transport)
+        self.assertEqual(gl[0]["full_name"], "team/core")
+        self.assertTrue(gl[0]["private"])
+
+        gt = list_repositories("gitea", "gt_tok", "https://gitea.local", transport=forge_transport)
+        self.assertEqual(gt[0]["full_name"], "ops/infra")
+        self.assertTrue(gt[0]["private"])
+
+
+if __name__ == "__main__":
+    unittest.main()
