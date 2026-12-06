@@ -141,8 +141,8 @@ def main(argv: list[str] | None = None) -> int:
             client = PersonAuthDeviceClient(issuer=args.issuer, client_id=args.client_id)
             start = client.start_device(scope=args.scope)
             verify_url = start.get("verification_uri_complete") or start.get("verification_uri") or ""
-            print(f"Open: {verify_url}")
-            print(f"Code: {start.get('user_code', '')}")
+            print(f"Open: {verify_url}", flush=True)
+            print(f"Code: {start.get('user_code', '')}", flush=True)
             tok = client.poll_token(
                 str(start["device_code"]),
                 interval=int(start.get("interval", 5)),
