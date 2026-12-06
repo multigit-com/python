@@ -2,6 +2,14 @@
 """MultiGit CLI & Python SDK with PersonAuth RFC 8628 and Lockerless credential leases."""
 
 from .forges import ForgeError, list_repositories
+from .layout import (
+    RepoCoordinate,
+    parse_coordinate,
+    plan_migrate_legacy,
+    scan_workspace,
+    sync_repositories,
+    workspace_path,
+)
 from .lockerless_bridge import (
     LockerlessClient,
     LockerlessError,
@@ -33,6 +41,7 @@ __all__ = [
     "PersonAuthDeviceClient",
     "PersonAuthError",
     "ProviderSpec",
+    "RepoCoordinate",
     "build_lockerless_client",
     "check_providers",
     "clear_token",
@@ -40,9 +49,14 @@ __all__ = [
     "list_repositories",
     "load_provider_overrides",
     "load_token",
+    "parse_coordinate",
+    "plan_migrate_legacy",
     "planfile_leased_environment",
     "resolve_lockerless_token",
     "resolve_provider_specs",
     "save_token",
+    "scan_workspace",
+    "sync_repositories",
     "token_store_path",
+    "workspace_path",
 ]
