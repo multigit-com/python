@@ -34,19 +34,27 @@ multigit vault doctor
 multigit planfile --providers github,gitlab,onedev,gitea,jira --ticket PLF-123 \
   -- sync onedev --direction from
 
-# Listowanie i synchronizacja repozytoriów w strukturze [domain]/[org]/[project]
+# Listowanie i synchronizacja repozytoriów w strukturze [domain]/[org]/[project] (5 platform)
 multigit repos list --provider github --org multigit-com
 multigit repos list --provider gitlab
+multigit repos list --provider gitea
+multigit repos list --provider bitbucket --org my-workspace
+multigit repos list --provider onedev --org subactor
 multigit repos sync --provider gitlab --root ~/repos --dry-run
 
 # Narzędzia układu katalogów [domain]/[org]/[project]
 multigit workspace resolve https://gitlab.com/team/core.git --root ~/repos
+multigit workspace clone git@gitlab.com:team/core.git --root ~/repos
 multigit workspace scan --root ~/repos
-multigit workspace migrate-plan --from-root ~/github --to-root ~/repos
+multigit workspace migrate-plan --from-root ~/github --to-root ~/repos --org multigit-com
+# Fail-closed migracja ze starszego układu <org>/<project> (blokuje aktywne worktree i .subactor/leases/*.json)
+multigit workspace migrate --from-root ~/github --to-root ~/repos --org multigit-com --apply
 ```
 
 ## Testy
 
+Uruchamiaj bezpośrednio plik testowy z `PYTHONPATH="src:."` (wywołanie `python3 -m unittest` umieszcza bieżący katalog przed `PYTHONPATH` i powoduje kolizję z historycznym skryptem `multigit.py` w katalogu głównym):
+
 ```bash
-PYTHONPATH=src:. python3 -m unittest discover -s tests -v
+PYTHONPATH="src:." python3 tests/test_multigit.py -v
 ```
