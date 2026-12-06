@@ -48,8 +48,9 @@ def http_transport(method: str, url: str, headers: dict[str, str], body: bytes |
             return resp.status, resp.read(_MAX_RESPONSE + 1)[:_MAX_RESPONSE]
     except HTTPError as exc:
         return exc.code, exc.read(_MAX_RESPONSE)
-    except URLError as exc:
-        raise PersonAuthError(f"Cannot reach {urlsplit(url).netloc}: {exc.reason}") from None
+    except (URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise PersonAuthError(f"Cannot reach {urlsplit(url).netloc}: {reason}", error="network_error") from None
 
 
 def token_store_path() -> Path:
@@ -150,28 +151,43 @@ class PersonAuthDeviceClient:
         expires_in: int = 600,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        max_transient_errors: int = 5,
     ) -> dict[str, Any]:
         wait_sec = max(1, int(interval))
         deadline = monotonic_fn() + max(1, int(expires_in))
+        transient_errors = 0
         while True:
             if monotonic_fn() > deadline:
                 raise PersonAuthError("Device authorization timed out", error="expired_token")
             sleep_fn(wait_sec)
-            status, payload = self._post_form(
-                "/oauth/token",
-                {
-                    "grant_type": DEVICE_GRANT_TYPE,
-                    "device_code": device_code,
-                    "client_id": self.client_id,
-                },
-                allow_error=True,
-            )
+            try:
+                status, payload = self._post_form(
+                    "/oauth/token",
+                    {
+                        "grant_type": DEVICE_GRANT_TYPE,
+                        "device_code": device_code,
+                        "client_id": self.client_id,
+                    },
+                    allow_error=True,
+                )
+            except PersonAuthError as exc:
+                if exc.error == "network_error" and transient_errors < max_transient_errors:
+                    transient_errors += 1
+                    wait_sec = min(30, wait_sec + 2)
+                    continue
+                raise
+            if status in {502, 503, 504} and transient_errors < max_transient_errors:
+                transient_errors += 1
+                wait_sec = min(30, wait_sec + 2)
+                continue
             if status < 400 and payload.get("access_token"):
                 return payload
             err = str(payload.get("error") or "server_error")
             if err == "authorization_pending":
+                transient_errors = 0
                 continue
             if err == "slow_down":
+                transient_errors = 0
                 wait_sec += 5
                 continue
             desc = str(payload.get("error_description") or f"HTTP {status}")

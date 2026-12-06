@@ -221,6 +221,37 @@ class PersonAuthTests(unittest.TestCase):
             client.poll_token("dev1", interval=1, expires_in=10, sleep_fn=lambda _: None)
         self.assertEqual(ctx.exception.error, "access_denied")
 
+    def test_poll_retries_transient_network_errors_then_succeeds(self) -> None:
+        calls = 0
+
+        def flaky_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return 400, json.dumps({"error": "authorization_pending"}).encode()
+            if calls == 2:
+                raise PersonAuthError("Cannot reach personauth.com: timed out", error="network_error")
+            if calls == 3:
+                return 503, json.dumps({"error": "temporarily_unavailable"}).encode()
+            return 200, json.dumps({"access_token": "pa_tok_recovered"}).encode()
+
+        sleeps: list[float] = []
+        client = PersonAuthDeviceClient(transport=flaky_transport)
+        tok = client.poll_token("dev1", interval=2, expires_in=120, sleep_fn=sleeps.append, monotonic_fn=lambda: 0.0)
+        self.assertEqual(tok["access_token"], "pa_tok_recovered")
+        self.assertEqual(calls, 4)
+        self.assertEqual(sleeps, [2, 2, 4, 6])
+
+        def always_timeout(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+            raise PersonAuthError("Cannot reach personauth.com: timed out", error="network_error")
+
+        failing_client = PersonAuthDeviceClient(transport=always_timeout)
+        with self.assertRaises(PersonAuthError) as exc_ctx:
+            failing_client.poll_token(
+                "dev2", interval=1, expires_in=300, sleep_fn=lambda _: None, monotonic_fn=lambda: 0.0, max_transient_errors=2
+            )
+        self.assertEqual(exc_ctx.exception.error, "network_error")
+
 
 class LockerlessAndPlanfileTests(unittest.TestCase):
     def setUp(self) -> None:
