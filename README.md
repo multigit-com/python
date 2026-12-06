@@ -22,6 +22,11 @@ multigit auth logout
 # Lista obsługiwanych platform i zmiennych środowiskowych
 multigit vault providers
 
+# Połączenie tokenu Lockerless przez jednorazowy link (share.open) lub token lk_svc_...
+printf '%s\n' 'https://lockerless.com/s#lk_shr_...' | multigit vault connect-share --stdin
+multigit vault status
+multigit vault disconnect
+
 # Sprawdzenie obecności wpisów w lockerless.com (bez ujawniania wartości)
 multigit vault doctor
 

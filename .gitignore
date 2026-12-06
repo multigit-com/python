@@ -137,3 +137,13 @@ dist
 /owner/
 /.orgs2022
 /.token2
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+build/
+dist/
