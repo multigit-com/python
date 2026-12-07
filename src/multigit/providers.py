@@ -108,6 +108,31 @@ PROVIDERS: dict[str, ProviderSpec] = {
         origin_env_var="LINEAR_API_URL",
         fields=(FieldBinding("api_key", "LINEAR_API_KEY"),),
     ),
+    "tellmesh": ProviderSpec(
+        id="tellmesh",
+        name="TellMesh",
+        default_entry="tellmesh",
+        default_origin="https://tellmesh.com",
+        origin_env_var="TELLMESH_BASE_URL",
+        url_env_var="TELLMESH_BASE_URL",
+        fields=(
+            FieldBinding("device_token", "TELLMESH_DEVICE_TOKEN"),
+            FieldBinding("device_id", "TELLMESH_DEVICE_ID", required=False),
+            FieldBinding("gateway", "TELLMESH_GATEWAY", required=False),
+        ),
+    ),
+    "plesk": ProviderSpec(
+        id="plesk",
+        name="Plesk SSH CA",
+        default_entry="plesk-ssh-ca",
+        default_origin="https://plesk.example.com",
+        origin_env_var="PLESK_CA_ORIGIN",
+        url_env_var="PLESK_CA_ORIGIN",
+        fields=(
+            FieldBinding("ca_private_key", "PLESK_SSH_CA_KEY", required=False),
+            FieldBinding("ssh_target", "ECOSYS_SSH_TARGET", required=False),
+        ),
+    ),
 }
 
 

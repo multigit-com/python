@@ -56,6 +56,11 @@ from .tellmesh_runner import (
     build_tellmesh_agent_config,
     execute_tellmesh_op,
 )
+from .tellmesh_vm import (
+    SUPPORTED_VM_TELLMESH_OPS,
+    build_tellmesh_vm_device_config,
+    execute_vm_tellmesh_op,
+)
 from .wellman_uri import (
     FORBIDDEN_URIS,
     SUPPORTED_URIS,
@@ -81,9 +86,11 @@ __all__ = [
     "SUPPORTED_PLESK_TELLMESH_OPS",
     "SUPPORTED_TELLMESH_OPS",
     "SUPPORTED_URIS",
+    "SUPPORTED_VM_TELLMESH_OPS",
     "build_lockerless_client",
     "build_tellmesh_agent_config",
     "build_tellmesh_plesk_device_config",
+    "build_tellmesh_vm_device_config",
     "check_providers",
     "clear_token",
     "clear_vault_token",
@@ -93,6 +100,7 @@ __all__ = [
     "execute_migrate_legacy",
     "execute_plesk_tellmesh_op",
     "execute_tellmesh_op",
+    "execute_vm_tellmesh_op",
     "inspect_planfile_repos",
     "invoke_uri",
     "lease_provider_env",
