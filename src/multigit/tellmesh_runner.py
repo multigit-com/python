@@ -17,6 +17,7 @@ from .lockerless_bridge import LockerlessError, build_lockerless_client, planfil
 from .providers import resolve_provider_specs
 from .tellmesh_plesk import SUPPORTED_PLESK_TELLMESH_OPS, build_tellmesh_plesk_device_config, execute_plesk_tellmesh_op
 from .tellmesh_pr import build_tellmesh_agent_config, create_pull_request, find_branch_worktree, push_branch_with_leased_token, run_git
+from .tellmesh_vm import SUPPORTED_VM_TELLMESH_OPS, build_tellmesh_vm_device_config, execute_vm_tellmesh_op
 from .wellman_uri import new_trace_id
 
 SUPPORTED_TELLMESH_OPS = ("ticket.create", "pr.open", "planfile.sync")
@@ -210,11 +211,13 @@ def execute_tellmesh_op(
     """Execute one fail-closed TellMesh `proc_op` strictly under `workspace_root`."""
     if op in FORBIDDEN_TELLMESH_OPS:
         raise PermissionError(f"merge_authority_forbidden: operation {op!r} is forbidden by wellmanifest/merge")
-    if op not in (*SUPPORTED_TELLMESH_OPS, *SUPPORTED_PLESK_TELLMESH_OPS):
+    if op not in (*SUPPORTED_TELLMESH_OPS, *SUPPORTED_PLESK_TELLMESH_OPS, *SUPPORTED_VM_TELLMESH_OPS):
         raise ValueError(f"Unsupported TellMesh op: {op!r}")
     tid = new_trace_id(trace_id)
     cleaned = _validate_arg_keys(arguments)
     ws = Path(workspace_root).expanduser().resolve()
+    if op in SUPPORTED_VM_TELLMESH_OPS:
+        return execute_vm_tellmesh_op(op, cleaned, workspace_root=ws, lockerless_client=lockerless_client, lockerless_url=lockerless_url, overrides=overrides, trace_id=tid, runner=runner)
     if op == "plesk.status" and not str(cleaned.get("repo") or "").strip():
         return execute_plesk_tellmesh_op(op, cleaned, None, "", workspace_root=ws, lockerless_client=lockerless_client, lockerless_url=lockerless_url, overrides=overrides, trace_id=tid, runner=runner)
     repo_path, slug_ref, _ = resolve_repo_in_root(ws, str(cleaned.get("repo") or ""))
@@ -231,7 +234,8 @@ def execute_tellmesh_op(
 def handle_tellmesh_exec(args: Any, overrides: Mapping[str, Mapping[str, Any]]) -> int:
     """CLI handler for `multigit tellmesh-exec`."""
     if getattr(args, "print_config", False):
-        cfg = build_tellmesh_plesk_device_config(args.device_id, args.root) if getattr(args, "profile", "multigit") == "plesk" else build_tellmesh_agent_config(args.device_id, args.root)
+        profile = getattr(args, "profile", "multigit")
+        cfg = build_tellmesh_plesk_device_config(args.device_id, args.root) if profile == "plesk" else (build_tellmesh_vm_device_config(args.device_id, args.root) if profile == "vm" else build_tellmesh_agent_config(args.device_id, args.root))
         print(json.dumps(cfg, indent=2, ensure_ascii=False))
         return 0
     if not args.op:
