@@ -45,6 +45,11 @@ from .personauth import (
     token_store_path,
 )
 from .providers import PROVIDERS, ProviderSpec, load_provider_overrides, resolve_provider_specs
+from .tellmesh_plesk import (
+    SUPPORTED_PLESK_TELLMESH_OPS,
+    build_tellmesh_plesk_device_config,
+    execute_plesk_tellmesh_op,
+)
 from .tellmesh_runner import (
     FORBIDDEN_TELLMESH_OPS,
     SUPPORTED_TELLMESH_OPS,
@@ -73,10 +78,12 @@ __all__ = [
     "PersonAuthError",
     "ProviderSpec",
     "RepoCoordinate",
+    "SUPPORTED_PLESK_TELLMESH_OPS",
     "SUPPORTED_TELLMESH_OPS",
     "SUPPORTED_URIS",
     "build_lockerless_client",
     "build_tellmesh_agent_config",
+    "build_tellmesh_plesk_device_config",
     "check_providers",
     "clear_token",
     "clear_vault_token",
@@ -84,6 +91,7 @@ __all__ = [
     "compute_plan_to_log_metrics",
     "connect_lockerless_share",
     "execute_migrate_legacy",
+    "execute_plesk_tellmesh_op",
     "execute_tellmesh_op",
     "inspect_planfile_repos",
     "invoke_uri",
