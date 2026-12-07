@@ -13,6 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from multigit import SUPPORTED_PLESK_TELLMESH_OPS, build_tellmesh_plesk_device_config, cli, execute_tellmesh_op
 
@@ -130,12 +131,13 @@ class TellmeshPleskTests(unittest.TestCase):
                 receipt_line = json.dumps({"schema": "ecosys.ops-receipt/v1", "action": "deploy", "domain": "cotermin.com", "payloadSha256": sha})
                 return subprocess.CompletedProcess(argv, 0, stdout=b"ok\n" + receipt_line.encode() + b"\n", stderr=b"")
 
-            res = execute_tellmesh_op(
-                "plesk.deploy",
-                {"repo": "acme/site", "ref": commit, "ticket": "ticket-015"},
-                workspace_root=ws,
-                runner=fake_runner,
-            )
+            with patch("multigit.tellmesh_plesk._find_ssh_cert_tool", return_value="ecosys-ssh-cert"):
+                res = execute_tellmesh_op(
+                    "plesk.deploy",
+                    {"repo": "acme/site", "ref": commit, "ticket": "ticket-015"},
+                    workspace_root=ws,
+                    runner=fake_runner,
+                )
             self.assertTrue(res["ok"] and res["executed"])
             self.assertEqual(res["ca_source"], "lockerless:plesk-ssh-ca")
             self.assertEqual(res["ops_receipt"]["payloadSha256"], res["payload_sha256"])
@@ -159,7 +161,8 @@ class TellmeshPleskTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, stdout="CERT issued\n", stderr="")
                 return subprocess.CompletedProcess(argv, 0, stdout=b"Domain name: cotermin.com\nDomain status: OK\n", stderr=b"")
 
-            res = execute_tellmesh_op("plesk.status", {"domain": "cotermin.com", "ticket": "ticket-015"}, workspace_root=ws, runner=fake_runner)
+            with patch("multigit.tellmesh_plesk._find_ssh_cert_tool", return_value="ecosys-ssh-cert"):
+                res = execute_tellmesh_op("plesk.status", {"domain": "cotermin.com", "ticket": "ticket-015"}, workspace_root=ws, runner=fake_runner)
             self.assertTrue(res["ok"])
             self.assertIn("Domain status: OK", res["output"])
             self.assertIn("status", calls[0])
