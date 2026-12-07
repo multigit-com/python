@@ -145,4 +145,12 @@ def build_parser(package_version: str) -> argparse.ArgumentParser:
     inv_p.add_argument("--trace-id", default=None, help="Optional X-UriBus-Trace-Id override.")
     inv_p.add_argument("--ledger", default=None, help="Optional NDJSON plan->log ledger path.")
 
+    tm_p = sub.add_parser("tellmesh-exec", help="Execute TellMesh proc_ops (ticket.create, pr.open, planfile.sync) with Lockerless leases.")
+    tm_p.add_argument("--op", default=None, help="Operation name: ticket.create, pr.open, or planfile.sync.")
+    tm_p.add_argument("--root", default=".", help="Workspace root directory.")
+    tm_p.add_argument("--args-json", default=None, help="JSON argument object (defaults to stdin or TELLMESH_ARG_* env vars).")
+    tm_p.add_argument("--trace-id", default=None, help="Optional X-UriBus-Trace-Id override.")
+    tm_p.add_argument("--print-config", action="store_true", help="Print tellmesh_deploy_agent.py JSON config snippet and exit.")
+    tm_p.add_argument("--device-id", default="multigit-runner", help="TellMesh device_id for --print-config.")
+
     return parser

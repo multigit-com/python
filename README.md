@@ -57,6 +57,9 @@ multigit workspace migrate --from-root ~/github --to-root ~/repos --org multigit
 # Inspekcja wersji i trasy Wellman URI Bus (plan->log)
 multigit --version
 multigit uri catalog
+
+# Runner TellMesh `proc_ops` (ticket.create / pr.open / planfile.sync z dzierżawą Lockerless, bez merge)
+multigit tellmesh-exec --print-config --device-id multigit-runner --root ~/repos
 ```
 
 ## Testy

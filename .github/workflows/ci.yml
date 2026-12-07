@@ -21,6 +21,7 @@ jobs:
         run: |
           PYTHONPATH="src:." python3 tests/test_multigit.py -v
           PYTHONPATH="src:." python3 tests/test_uribus_transparency.py -v
+          PYTHONPATH="src:." python3 tests/test_tellmesh_runner.py -v
       - name: Install editable package and verify CLI
         run: |
           python -m pip install --upgrade pip setuptools
