@@ -33,6 +33,7 @@ from .personauth import (
     save_token,
 )
 from .providers import PROVIDERS, load_provider_overrides, resolve_provider_specs
+from .tellmesh_runner import handle_tellmesh_exec
 from .wellman_uri import FORBIDDEN_URIS, SUPPORTED_URIS, URIBUS_PROFILE_SCHEMA, invoke_uri
 
 
@@ -198,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.group == "workspace":
         return handle_workspace_cmd(args)
+
+    if args.group == "tellmesh-exec":
+        return handle_tellmesh_exec(args, overrides)
 
     if args.group == "uri":
         if args.uri_cmd == "catalog":

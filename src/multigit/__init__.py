@@ -45,6 +45,12 @@ from .personauth import (
     token_store_path,
 )
 from .providers import PROVIDERS, ProviderSpec, load_provider_overrides, resolve_provider_specs
+from .tellmesh_runner import (
+    FORBIDDEN_TELLMESH_OPS,
+    SUPPORTED_TELLMESH_OPS,
+    build_tellmesh_agent_config,
+    execute_tellmesh_op,
+)
 from .wellman_uri import (
     FORBIDDEN_URIS,
     SUPPORTED_URIS,
@@ -57,6 +63,7 @@ from .wellman_uri import (
 __all__ = [
     "DEFAULT_CLIENT_ID",
     "DEFAULT_ISSUER",
+    "FORBIDDEN_TELLMESH_OPS",
     "FORBIDDEN_URIS",
     "ForgeError",
     "LockerlessClient",
@@ -66,8 +73,10 @@ __all__ = [
     "PersonAuthError",
     "ProviderSpec",
     "RepoCoordinate",
+    "SUPPORTED_TELLMESH_OPS",
     "SUPPORTED_URIS",
     "build_lockerless_client",
+    "build_tellmesh_agent_config",
     "check_providers",
     "clear_token",
     "clear_vault_token",
@@ -75,6 +84,7 @@ __all__ = [
     "compute_plan_to_log_metrics",
     "connect_lockerless_share",
     "execute_migrate_legacy",
+    "execute_tellmesh_op",
     "inspect_planfile_repos",
     "invoke_uri",
     "lease_provider_env",
